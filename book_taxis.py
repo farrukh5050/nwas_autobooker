@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 import sys
 from pathlib import Path
 from pytz import timezone
+import tempfile
 
 # Ensure dotenv works inside PyInstaller .exe
 if getattr(sys, "frozen", False):
@@ -63,7 +64,8 @@ def has_already_booked_group(jrny_ids):
     path = _today_log_path()
     try:
         with open(path, "r", encoding="utf-8") as f:
-            booking_log = json.load(f)
+            content = f.read()
+            booking_log = json.loads(content) if content.strip() else {}
     except FileNotFoundError:
         return False
 
@@ -85,7 +87,8 @@ def log_booking(jrny_ids, booking_id):
 
     try:
         with open(log_path, "r", encoding="utf-8") as f:
-            booking_log = json.load(f)
+            content = f.read()
+            booking_log = json.loads(content) if content.strip() else {}
     except FileNotFoundError:
         booking_log = {}
 
@@ -100,8 +103,19 @@ def log_booking(jrny_ids, booking_id):
     # Update log
     booking_log[booking_id_str] = combined
 
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(booking_log, f, indent=2)
+    # Replace the log only after the complete JSON has been written.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=log_dir,
+                                         suffix=".tmp", delete=False) as f:
+            temp_path = f.name
+            json.dump(booking_log, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, log_path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 class FakeResponse:
@@ -163,7 +177,6 @@ def make_booking(run_data):
 
     try:
         response = session.post(booking_url, json=payload, timeout=10)
-
         # response = FakeResponse()  # Use fake response for testing without hitting real API
         print(f"Booking response: {response.status_code} - {response.text}")
     except requests.exceptions.RequestException as e:

@@ -34,36 +34,25 @@ RUN_COLUMN = "run"  # Ensure this matches the column containing cost centers
 COLS_TO_DROP = ["age", "cat", "description", "time", "cost_center"]
 UPDATE_COLS_TO_DROP = ["time", "cost_center"]
 
-# Always prefer a .env file NEXT TO the exe (or script when not frozen)
+# Load only the bookings_log .env beside the application directory.
 if getattr(sys, "frozen", False):
-    app_dir = Path(sys.executable).parent  # folder containing the .exe
+    app_dir = Path(sys.executable).resolve().parent
 else:
-    app_dir = Path(__file__).parent  # folder containing the .py
+    app_dir = Path(__file__).resolve().parent
 
-# Try these locations in order
-candidate_env_files = [
-    app_dir / "json_data" / "bookings_log" / ".env",  # <— folder containing the .exe
-    Path.cwd() / "json_data" / "bookings_log" / ".env",  # if launched from elsewhere
-]
+dotenv_path = app_dir / "json_data" / "bookings_log" / ".env"
+if not dotenv_path.is_file():
+    print(f"Environment file not found: {dotenv_path}")
+    sys.exit(1)
 
-loaded = False
-for p in candidate_env_files:
-    if p.exists():
-        load_dotenv(p)  # load this file
-        loaded = True
-        print(f"Loaded environment")
-        break
-
-if not loaded:
-    # Fallback: respect real OS env vars if user set them in Windows
-    load_dotenv()  # no path — doesn’t override OS env
-    print("No .env file found next to the app; relying on OS environment variables.")
+load_dotenv(dotenv_path, override=True)
+print(f"Loaded environment from {dotenv_path}")
 
 username = os.getenv("NWAS_USERNAME")
-password = "June@2026!"
+password = os.getenv("NWAS_PASSWORD")
 if not username or not password:
     print(
-        "NWAS_USERNAME or NWAS_PASSWORD not set. Put them in a .env next to the .exe."
+        f"NWAS_USERNAME or NWAS_PASSWORD not set in {dotenv_path}."
     )
     sys.exit(1)
 

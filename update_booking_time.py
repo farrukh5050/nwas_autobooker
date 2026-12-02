@@ -49,7 +49,8 @@ def get_today_json():
     booking_log_path = log_dir / f"bookings_log_{today_str}.json"
     try:
         with open(booking_log_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            content = f.read()
+            return json.loads(content) if content.strip() else {}
     except FileNotFoundError:
         return {}
 
