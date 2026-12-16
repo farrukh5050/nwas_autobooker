@@ -15,6 +15,7 @@ class Booking(Base):
         Index(
             "uq_bookings_active_group",
             "service_date",
+            "cost_center",
             "jrny_ids",
             unique=True,
             postgresql_where=text("status IN ('pending', 'booked', 'uncertain')"),
@@ -23,6 +24,8 @@ class Booking(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     service_date: Mapped[date] = mapped_column(Date)
+    cost_center: Mapped[str] = mapped_column(String(50), default="", server_default="")
+    source_event_ids: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), default=list, server_default="{}")
     autocab_booking_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
     # Journey ids covered by this booking, stored sorted (exact-set match = plain equality).
     jrny_ids: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), server_default="{}")

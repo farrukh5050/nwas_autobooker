@@ -29,6 +29,8 @@ def test_job_queues_checked_independently():
     namespace: dict[str, Any] = {
         "JOURNEYS": normal_model,
         "REBOOKS": rebook_model,
+        "run_memo": {},
+        "reference_cache": {},
     }
 
     isolated_module = ast.Module(

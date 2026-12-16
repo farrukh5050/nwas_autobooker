@@ -5,24 +5,15 @@ import json
 from datetime import datetime, timedelta
 from geopy.distance import geodesic
 import re
-from book_taxis import is_dry_run, make_booking
+from book_taxis import (is_dry_run, make_booking, parse_int_list,
+                        FORBIDDEN_DRIVERS, REQUESTED_DRIVERS, FORBIDDEN_VEHICLES, REQUESTED_VEHICLES)
 from send_email import send_alert
-from database.db_conn import REBOOKS, mark_jrny_ids_booked
+from database.db_conn import REBOOKS, mark_rows
 from database.reference import apply_ghost_name, get_time_adjustment
-import sys
-from pathlib import Path
 from dotenv import load_dotenv
 import html
 
-# Ensure dotenv works inside PyInstaller .exe
-if getattr(sys, "frozen", False):
-    base_path = Path(sys.executable).parent
-else:
-    base_path = Path(__file__).parent
-
-dotenv_path = base_path / ".env"
-
-load_dotenv(dotenv_path)
+load_dotenv()
 
 HERE_API_KEY = os.getenv("HERE_API_KEY")
 API_URL = "https://wps.hereapi.com/v8/findsequence2"
@@ -30,17 +21,7 @@ TEST_MODE = os.getenv("TEST_MODE", "False").lower() in ("true", "1", "yes")
 COMPANY_ID = int(os.getenv("COMPANY_ID", "1"))
 CUSTOMER_ID=os.getenv("CUSTOMER_ID")
 
-def parse_int_list(value):
-    if not value:
-        return []
-    return [int(x.strip()) for x in value.strip().strip("[]").split(",") if x.strip().isdigit()]
-
-CAPABILITIES=parse_int_list(os.getenv("CAPABILITIES"))
-# Configure booking restrictions in .env; use [] to leave a list empty.
-FORBIDDEN_DRIVERS = parse_int_list(os.getenv("FORBIDDEN_DRIVERS", "1361,6355"))
-REQUESTED_DRIVERS = parse_int_list(os.getenv("REQUESTED_DRIVERS", ""))
-FORBIDDEN_VEHICLES = parse_int_list(os.getenv("FORBIDDEN_VEHICLES", "2412,3689,4312"))
-REQUESTED_VEHICLES = parse_int_list(os.getenv("REQUESTED_VEHICLES", ""))
+CAPABILITIES = parse_int_list(os.getenv("CAPABILITIES"))
 
 POSTCODE_RE = re.compile(
     r"""
@@ -288,157 +269,63 @@ def adjust_pickup_time(passengers,pickup_is_hospital,destination_is_hospital,pic
     return base_time.isoformat()
 
 def find_optimal_route_from_coords(run_df):
-    HERE_API_KEY = os.getenv("HERE_API_KEY")
-    if not HERE_API_KEY:
+    waypoints, seen = [], set()
+    for idx, passenger in run_df.iterrows():
+        for label, direction in (("pickup", "from"), ("drop", "to")):
+            coord = coord_tuple(passenger.get(f"{direction}_coord"))
+            address = passenger.get(f"{direction}_norm")
+            if not coord or not address:
+                raise ValueError("incomplete_route_input")
+            key = (label, address.lower().strip(), coord)
+            if key in seen:
+                continue
+            seen.add(key)
+            waypoints.append({
+                "id": f"wp{len(waypoints)}", "label": label, "type": label,
+                "coord": coord, "original": address,
+                "coordinate": {"latitude": coord[0], "longitude": coord[1]},
+                "zone": passenger.get(f"{direction}_zone_obj", {}),
+                "town": passenger.get(f"{direction}_town", ""),
+                "row_index": idx, "direction": direction,
+            })
+    pickups = [p for p in waypoints if p["label"] == "pickup"]
+    drops = [p for p in waypoints if p["label"] == "drop"]
+    if not pickups or not drops:
+        raise ValueError("incomplete_route_input")
+    if len(pickups) == len(drops) == 1:
+        return pickups + drops
+    start = max(pickups, key=lambda p: max(geodesic(p["coord"], d["coord"]).miles for d in drops))
+    end = max(drops, key=lambda d: max(geodesic(d["coord"], p["coord"]).miles for p in pickups))
+    intermediate = [p for p in waypoints if p["id"] not in (start["id"], end["id"])]
+    api_key = os.getenv("HERE_API_KEY")
+    if not api_key:
         raise ValueError("Missing HERE_API_KEY")
 
-    passengers = run_df.to_dict(orient="records")
+    def parameter(point):
+        return f"{point['id']};{point['coord'][0]},{point['coord'][1]}"
 
-    waypoints, seen_keys = [], set()
-
-    for p in passengers:
-        for label, coord_key, addr_key in [
-            ("pickup", "from_coord", "from_norm"),
-            ("drop", "to_coord", "to_norm"),
-        ]:
-            coord = coord_tuple(p.get(coord_key))
-            addr = p.get(addr_key)
-            if coord and addr:
-                # Deduplicate by full address string (not just coordinates)
-                key = f"{label}:{addr.lower().strip()}"
-                if key not in seen_keys:
-                    waypoints.append(
-                        {
-                            "label": label,
-                            "coord": coord,
-                            "original": p.get(addr_key),
-                            "zone": p.get(f"{coord_key.split('_')[0]}_zone_obj", {}),
-                            "town": (
-                                ""
-                                if pd.isna(p.get(f"{coord_key.split('_')[0]}_town", ""))
-                                else p.get(
-                                    f"{coord_key.split('_')[0]}_town", ""
-                                ).strip()
-                            ),
-                        }
-                    )
-                    seen_keys.add(key)
-
-    if not waypoints or len(waypoints) < 2:
-        return []
-
-    pickups = [wp for wp in waypoints if wp["label"] == "pickup"]
-    drops = [wp for wp in waypoints if wp["label"] == "drop"]
-
-    zone = decode_zone(pickups[0]["zone"]) if pickups else {}
-    # ➤ SHORT CIRCUIT if only one pickup and one drop
-    if len(pickups) == 1 and len(drops) == 1:
-        return [
-            {
-                "label": "pickup",
-                "coord": pickups[0]["coord"],
-                "type": "pickup",
-                "original": pickups[0]["original"],
-                "coordinate": {
-                    "latitude": pickups[0]["coord"][0],
-                    "longitude": pickups[0]["coord"][1],
-                },
-                "zone": pickups[0]["zone"],
-                "zoneId": zone.get("id", 0),
-                "town": pickups[0]["town"],
-            },
-            {
-                "label": "drop",
-                "coord": drops[0]["coord"],
-                "type": "drop",
-                "original": drops[0]["original"],
-                "coordinate": {
-                    "latitude": drops[0]["coord"][0],
-                    "longitude": drops[0]["coord"][1],
-                },
-                "zone": drops[0]["zone"],
-                "zoneId": decode_zone(drops[0]["zone"]).get("id", 0),
-                "town": drops[0]["town"],
-            },
-        ]
-
-    # Select start as furthest pickup from all drops
-    start_wp = max(
-        pickups,
-        key=lambda p: max(geodesic(p["coord"], d["coord"]).miles for d in drops),
-    )
-
-    # Select end as furthest drop from all pickups
-    end_wp = max(
-        drops,
-        key=lambda d: max(geodesic(d["coord"], p["coord"]).miles for p in pickups),
-    )
-
-    # All others are via points
-    intermediate_wps = [wp for wp in waypoints if wp not in (start_wp, end_wp)]
-
-    # Prepare HERE API parameters
-    params = {
-        "apikey": HERE_API_KEY,
-        "mode": "fastest;car;traffic:disabled",
-        "start": f"{start_wp['original']};{start_wp['coord'][0]},{start_wp['coord'][1]}",
-        "end": f"{end_wp['original']};{end_wp['coord'][0]},{end_wp['coord'][1]}",
-        "improveFor": "time",
-    }
-
-    for i, wp in enumerate(intermediate_wps, start=1):
-        params[f"destination{i}"] = (
-            f"{wp['original']};{wp['coord'][0]},{wp['coord'][1]}"
-        )
-
+    params = {"apikey": api_key, "mode": "fastest;car;traffic:disabled",
+              "start": parameter(start), "end": parameter(end), "improveFor": "time"}
+    params.update({f"destination{i}": parameter(p) for i, p in enumerate(intermediate, 1)})
     response = requests.get(API_URL, params=params, timeout=10)
     if response.status_code != 200:
-        raise Exception(f"HERE API error: HTTP {response.status_code}")
-
+        raise ValueError(f"HERE_HTTP_{response.status_code}")
     data = response.json()
-    if isinstance(data, dict) and "results" in data:
-        sequence = data["results"][0].get("waypoints", [])
-    else:
-        raise Exception("Unexpected HERE API response format")
-
-    coord_index_map = {
-        (round(wp["coord"][0], 7), round(wp["coord"][1], 7)): wp
-        for wp in [start_wp, end_wp] + intermediate_wps
-    }
-
-    ordered_points = []
-    for step in sequence:
-        key = (round(step["lat"], 7), round(step["lng"], 7))
-        wp = coord_index_map.get(key)
-        if wp:
-            ordered_points.append(
-                {
-                    "label": wp["label"],
-                    "coord": wp["coord"],
-                    "type": wp["label"],
-                    "original": wp["original"],
-                    "coordinate": {
-                        "latitude": wp["coord"][0],
-                        "longitude": wp["coord"][1],
-                    },
-                    "zone": wp["zone"],
-                    "zoneId": decode_zone(wp["zone"]).get("id", 0),
-                    "town": wp["town"],
-                }
-            )
-
-    # Business rule: ensure every pickup is sequenced before any drop
-    pickups_seq = [p for p in ordered_points if p["label"] == "pickup"]
-    drops_seq = [p for p in ordered_points if p["label"] == "drop"]
-    ordered_points = pickups_seq + drops_seq
-
-    return ordered_points
+    results = data.get("results", []) if isinstance(data, dict) else []
+    sequence = results[0].get("waypoints", []) if results else []
+    by_id = {p["id"]: p for p in waypoints}
+    received = [step.get("id") for step in sequence]
+    if len(received) != len(by_id) or set(received) != set(by_id):
+        raise ValueError("incomplete_route_response")
+    ordered = [by_id[pid] for pid in received]
+    # Preserve the existing rule: all pickups precede all drop-offs.
+    return [p for p in ordered if p["label"] == "pickup"] + [p for p in ordered if p["label"] == "drop"]
 
 
 def classify_run_addresses_with_corrected_vias(run_df):
     points = find_optimal_route_from_coords(run_df)
     if len(points) < 2:
-        return {"pickup": {}, "destination": {}, "vias": []}
+        raise ValueError("incomplete_route")
 
     # First pickup
     pickup = next((p for p in points if p["type"] == "pickup"), None)
@@ -451,6 +338,8 @@ def classify_run_addresses_with_corrected_vias(run_df):
     def format_point(p):
         zone = decode_zone(p["zone"])
         return {
+            "_row_index": p["row_index"],
+            "_direction": p["direction"],
             "address": {
                 "text": p["original"],
                 "zone": zone,
@@ -464,15 +353,10 @@ def classify_run_addresses_with_corrected_vias(run_df):
         "pickup": format_point(pickup),
         "destination": format_point(destination),
         "vias": [
-            {"type": "Via", "address": format_point(via)["address"], "note": ""}
+            {"type": "Via", **format_point(via), "note": ""}
             for via in vias
         ],
     }
-
-
-def coords_close(coord1, coord2, tol=1e-5):
-    """Return True if coordinates are within a small tolerance."""
-    return abs(coord1[0] - coord2[0]) < tol and abs(coord1[1] - coord2[1]) < tol
 
 
 def build_office_note(passengers, extra_phones, appt_time, pickup_is_hospital):
@@ -546,30 +430,12 @@ def hold_group(rdf, db_name, reason):
     print(f"Booking held ({reason}).")
     if is_dry_run():
         return
-    mark_jrny_ids_booked(db_name, ids, "held")
+    mark_rows(db_name, list(rdf["id"].astype(int)), "held")
     send_alert(
         "Booking held",
         f"Journeys {', '.join(map(str, ids))} were NOT booked ({reason}). "
-        f"Fix it, then run: python resolve_booking.py release {' '.join(map(str, ids))}",
-    )
-
-
-def find_matching_row_by_coord(rdf, coord, coord_column):
-    return next(
-        (
-            row
-            for _, row in rdf.iterrows()
-            if row[coord_column] and coords_close(row[coord_column], coord)
-        ),
-        None,
-    )
-
-
-def format_fallback_text(point):
-    coord = point["address"]["coordinate"]
-    return (
-        f"{point['address']['town']}, "
-        f"{coord['latitude']:.6f}, {coord['longitude']:.6f}"
+        f"Queue {db_name}, source rows {list(rdf['id'].astype(int))}. "
+        "Fix the problem, then use resolve_booking.py to release those exact rows/events.",
     )
 
 
@@ -590,57 +456,11 @@ def update_point_from_row(point, row, direction):
         point["address"]["postCode"] = post_code
         return
 
-    point["address"]["text"] = apply_ghost_name(format_fallback_text(point))
-    point["note"] = ""
-    point["address"]["postCode"] = ""
-
-
-def enrich_pickup_point(rdf, pickup):
-    pickup_coord = (
-        pickup["address"]["coordinate"]["latitude"],
-        pickup["address"]["coordinate"]["longitude"],
-    )
-    matched_pickup = find_matching_row_by_coord(rdf, pickup_coord, "from_coord_parsed")
-    update_point_from_row(pickup, matched_pickup, "from_address")
-
-
-def enrich_via_points(rdf, vias):
-    for via in vias:
-        via_coord = (
-            via["address"]["coordinate"]["latitude"],
-            via["address"]["coordinate"]["longitude"],
-        )
-        matched_row = None
-        for _, row in rdf.iterrows():
-            row_from_coord = row["from_coord_parsed"]
-            row_to_coord = row["to_coord_parsed"]
-            if row_from_coord and coords_close(row_from_coord, via_coord):
-                matched_row = ("from_address", row)
-                break
-            if row_to_coord and coords_close(row_to_coord, via_coord):
-                matched_row = ("to_address", row)
-                break
-
-        if matched_row is not None:
-            direction, row = matched_row
-            update_point_from_row(via, row, direction)
-        else:
-            update_point_from_row(via, None, "to_address")
-
-
-def enrich_destination_point(rdf, destination):
-    dest_coord = (
-        destination["address"]["coordinate"]["latitude"],
-        destination["address"]["coordinate"]["longitude"],
-    )
-    matched_dest = find_matching_row_by_coord(rdf, dest_coord, "to_coord_parsed")
-    update_point_from_row(destination, matched_dest, "to_address")
-
-
 def enrich_routing_points(rdf, routing):
-    enrich_pickup_point(rdf, routing["pickup"])
-    enrich_via_points(rdf, routing["vias"])
-    enrich_destination_point(rdf, routing["destination"])
+    for point in [routing["pickup"], *routing["vias"], routing["destination"]]:
+        row = rdf.loc[point.pop("_row_index")]
+        direction = point.pop("_direction")
+        update_point_from_row(point, row, f"{direction}_address")
     return routing
 
 
@@ -761,14 +581,11 @@ def build_booking_payload(routing, passengers):
     }
 
 
-def book_run(payload, db_name):
-    booking_response = make_booking(payload, replacement=(db_name == REBOOKS))
-    status = booking_response.get("status")
-    jrny_ids = booking_response.get("jrny_ids", [])
-
-    if status:
-        mark_jrny_ids_booked(db_name, jrny_ids=jrny_ids, status=status)
-    return booking_response
+def book_run(payload, db_name, row_ids):
+    response = make_booking(payload, replacement=(db_name == REBOOKS))
+    if response.get("status"):
+        mark_rows(db_name, row_ids, response["status"])
+    return response
 
 
 def generate_json_from_df(df, db_name):
@@ -781,7 +598,10 @@ def generate_json_from_df(df, db_name):
 
     results = {}
 
-    for unique_run, run_df in df.groupby("unique_run"):
+    group_keys = ["unique_run"]
+    if db_name == REBOOKS:
+        group_keys += ["original_booking_id", "source_key"]
+    for unique_run, run_df in df.groupby(group_keys):
         runs_to_process = build_runs_to_process(unique_run, run_df)
 
         for run_name, rdf in runs_to_process:
@@ -796,9 +616,13 @@ def generate_json_from_df(df, db_name):
                 )
                 passengers = rdf.to_dict(orient="records")
                 results[run_name] = build_booking_payload(routing, passengers)
+                results[run_name]["_cost_center"] = str(rdf.iloc[0]["cost_center"])
+                if db_name == REBOOKS:
+                    results[run_name]["_original_booking_id"] = int(rdf.iloc[0]["original_booking_id"])
+                    results[run_name]["_event_ids"] = list(rdf["id"].astype(int))
 
                 try:
-                    book_run(results[run_name], db_name)
+                    book_run(results[run_name], db_name, list(rdf["id"].astype(int)))
                 except Exception as e:
                     # Type only: exception text can carry URLs (with the HERE key) or addresses.
                     print(f"[ERROR] Booking failed for run {run_name}: {type(e).__name__}")
@@ -806,6 +630,7 @@ def generate_json_from_df(df, db_name):
 
             except Exception as e:
                 print(f"[ERROR] Run {run_name} failed: {type(e).__name__}")
+                hold_group(rdf, db_name, "route_validation_failed")
                 results[run_name] = {"error": type(e).__name__}
 
 

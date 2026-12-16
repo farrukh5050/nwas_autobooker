@@ -4,23 +4,18 @@ import time
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from datetime import datetime
 from io import StringIO
 import pandas as pd
-from dotenv import load_dotenv
-from pathlib import Path
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
     StaleElementReferenceException,
     TimeoutException,
 )
-import sys
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from database.db_conn import save_to_db, save_updates_to_db, save_rebooks_to_db, service_date
-from selenium.webdriver.chrome.service import Service
+from database.db_conn import ingest_logsheet, service_date, extract_phone_numbers
 
 # Constants
 PAGE_TIMEOUT = 20  # seconds to wait for an element to appear/become clickable
@@ -32,15 +27,6 @@ COLS_TO_DROP = ["age", "cat", "description", "time", "cost_center"]
 UPDATE_COLS_TO_DROP = ["time", "cost_center"]
 
 def load_nwas_credentials():
-    app_dir = (
-        Path(sys.executable).resolve().parent
-        if getattr(sys, "frozen", False)
-        else Path(__file__).resolve().parent
-    )
-    dotenv_path = app_dir / "json_data" / "bookings_log" / ".env"
-    if dotenv_path.is_file():
-        load_dotenv(dotenv_path, override=True)
-
     username = os.getenv("NWAS_USERNAME")
     password = os.getenv("NWAS_PASSWORD")
     if not username or not password:
@@ -218,54 +204,12 @@ def open_chrome_and_login():
         raise
 
 
-def extract_phone_numbers(value):
-    text = str(value)
-
-    # Match UK-style numbers with optional spaces
-    numbers = re.findall(r"0\d(?:\s?\d){9,10}", text)
-
-    if not numbers:
-        return ""
-
-    numbers = [num.replace(" ", "") for num in numbers]
-
-    # Prefer mobile numbers (start with 07)
-    mobiles = [num for num in numbers if num.startswith("07")]
-    if mobiles:
-        return mobiles[0]  # return the first mobile
-
-    # Otherwise return the first valid number
-    return numbers[0]
-
-
-def get_today_date():
-    return datetime.now().strftime("%Y-%m-%d")
-
-
 def close_driver(driver):
     try:
         driver.quit()
         print("WebDriver closed.")
     except Exception:
         print("WebDriver closing encountered an issue.")
-
-
-def format_time_string(raw_time):
-    if not isinstance(raw_time, str):
-        return None
-    times = re.findall(r"\b\d{1,2}:\d{2}\b", raw_time)
-    if not times:
-        return None
-    try:
-        hour, minute = map(int, times[-1].split(":"))  # grab the last time
-        current_date = datetime.now().date()  # <-- always “today”
-        dt = datetime.combine(current_date, datetime.min.time()).replace(
-            hour=hour, minute=minute
-        )
-        return dt.isoformat()
-    except Exception as e:
-        print(f"Time parse error for '{raw_time}': {e}")
-        return None
 
 
 def clean_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -330,11 +274,9 @@ def main():
         tables = pd.read_html(StringIO(str(html_content)), flavor="lxml")
         df: pd.DataFrame = tables[0].dropna(how="all")
         clean_data: pd.DataFrame = clean_table(df)
-        count = save_to_db(clean_data)
+        count, update_count, rebook_count = ingest_logsheet(clean_data)
         print(f"Successfully inserted {count} records into the database.")
-        update_count = save_updates_to_db(clean_data)
-        print(f"Successfully updated status for {update_count} records in the database.")
-        rebook_count = save_rebooks_to_db(clean_data)
+        print(f"Successfully inserted {update_count} update events in the database.")
         print(f"Successfully processed {rebook_count} rebookable journeys in the database.")
     except ValueError:
         print("No tables found.")

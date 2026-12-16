@@ -7,15 +7,13 @@ _cache = {}
 
 
 def _rules():
-    """Hospital aliases and time adjustments, loaded once per process."""
+    """Hospital aliases and time adjustments, loaded once per worker cycle."""
     if "aliases" not in _cache:
         with session_scope() as db:
             aliases = {a.pts_name: a.ghost_name for a in db.scalars(select(HospitalAlias))}
             adjustments = {t.name: (t.address, t.minutes) for t in db.scalars(select(TimeAdjustment))}
         if not aliases:
-            # Don't cache an empty set, so importing the rules later takes effect without a restart.
             print("[WARN] hospital_aliases is empty; run import_reference_data.py")
-            return aliases, adjustments
         _cache["aliases"], _cache["adjustments"] = aliases, adjustments
     return _cache["aliases"], _cache["adjustments"]
 

@@ -1,14 +1,13 @@
 import os
-import random
 import requests
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from pytz import timezone
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text, update, or_
 from sqlalchemy.exc import IntegrityError
 from database.db_conn import service_date
-from database.pg_models import Booking
-from database.pg_models.enums import BookingStatus
+from database.pg_models import Booking, Journey, JourneyEvent, JourneyStatus
+from database.pg_models.enums import BookingStatus, EventStatus, EventType
 from database.postgres import session_scope
 from send_email import send_alert
 
@@ -67,22 +66,51 @@ def _text(ids):
     return ", ".join(str(i) for i in ids)
 
 
-def claim_booking(jrny_ids, replacement=False):
+def claim_booking(jrny_ids, replacement=False, *, cost_center="", original_booking_id=None, event_ids=()):
     """Commit the intent to book BEFORE calling Autocab.
 
     Returns (booking_row_id, None) when this caller may submit, otherwise (None, reason).
     """
     ids = _ids(jrny_ids)
     day = service_date()
+    if not ids:
+        return None, "invalid_journey_ids"
     try:
         with session_scope() as db:
             # One claim at a time per day, so overlap checks cannot race each other.
             db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": day.toordinal()})
+            if cost_center:
+                source = db.scalars(select(Journey).where(
+                    Journey.service_date == day, Journey.cost_center == cost_center, Journey.jrny_id.in_(ids),
+                ).with_for_update()).all()
+                if {j.jrny_id for j in source} != set(ids) or any(
+                    j.status in (JourneyStatus.CANCELLED, JourneyStatus.ABORTED) for j in source
+                ):
+                    return None, "inactive_source_journey"
+            original = db.get(Booking, original_booking_id) if original_booking_id else None
+            if replacement:
+                if (original is None or original.service_date != day
+                        or original.status != BookingStatus.CANCELLED
+                        or original.cost_center != cost_center
+                        or not set(ids).issubset(original.jrny_ids)):
+                    return None, "original_cancellation_unconfirmed"
+                events = db.scalars(select(JourneyEvent).where(
+                    JourneyEvent.id.in_(list(event_ids)), JourneyEvent.service_date == day,
+                    JourneyEvent.cost_center == cost_center, JourneyEvent.original_booking_id == original.id,
+                    JourneyEvent.event_type == EventType.REBOOK, JourneyEvent.status == EventStatus.PENDING,
+                )).all()
+                latest_key = db.scalar(select(JourneyEvent.source_key).where(
+                    JourneyEvent.original_booking_id == original.id, JourneyEvent.event_type == EventType.REBOOK,
+                ).order_by(JourneyEvent.id.desc()).limit(1))
+                if ({e.jrny_id for e in events} != set(ids)
+                        or {e.source_key for e in events} != {latest_key}):
+                    return None, "invalid_replacement_events"
             live = db.execute(
                 select(Booking.id, Booking.jrny_ids, Booking.status).where(
                     Booking.service_date == day,
                     Booking.status.in_(LIVE),
-                    Booking.jrny_ids.overlap(ids),
+                    or_(Booking.cost_center == cost_center, Booking.cost_center == "", cost_center == ""),
+                    or_(Booking.jrny_ids.overlap(ids), Booking.jrny_ids == []),
                 )
             ).all()
             for _, members, status in live:
@@ -90,13 +118,14 @@ def claim_booking(jrny_ids, replacement=False):
                     return None, "duplicate_group" if status == BookingStatus.BOOKED else "outstanding_booking"
             if any(status != BookingStatus.BOOKED for _, _, status in live):
                 return None, "outstanding_booking"
-            if live and not replacement:
+            if live:
                 return None, "overlaps_live_booking"
 
             failed_before = db.scalar(
                 select(func.count()).select_from(Booking).where(
                     Booking.service_date == day,
                     Booking.jrny_ids == ids,
+                    Booking.cost_center == cost_center,
                     Booking.status == BookingStatus.FAILED,
                 )
             )
@@ -105,7 +134,9 @@ def claim_booking(jrny_ids, replacement=False):
                 status=BookingStatus.PENDING,
                 jrny_ids=ids,
                 attempts=failed_before + 1,
-                replaces_id=max((b for b, _, _ in live), default=None),
+                replaces_id=original_booking_id,
+                cost_center=cost_center,
+                source_event_ids=list(event_ids),
             )
             db.add(booking)
             db.flush()
@@ -125,11 +156,13 @@ def finish_booking(row_id, status, autocab_id=None, reason=None):
 
 def recover_stale_bookings():
     """A claim left PENDING by a dead process may already be in Autocab: mark it uncertain and alert."""
+    if is_dry_run():
+        return 0
     cutoff = datetime.now(timezone("UTC")) - STALE_AFTER
     with session_scope() as db:
         rows = db.execute(
             update(Booking)
-            .where(Booking.status == BookingStatus.PENDING, Booking.created_at < cutoff)
+            .where(Booking.service_date == service_date(), Booking.status == BookingStatus.PENDING, Booking.created_at < cutoff)
             .values(status=BookingStatus.UNCERTAIN, last_error="stale_pending")
             .returning(Booking.id, Booking.jrny_ids)
         ).all()
@@ -165,21 +198,12 @@ def _uncertain(row_id, jrny_ids, reason, status_code=None):
     return _result("held", reason, jrny_ids, status_code=status_code)
 
 
-class FakeResponse:
-    def __init__(self):
-        self.status_code = 200
-        self.text = "OK"
-        self._booking_id = random.randint(100000, 999999)
-
-    def json(self):
-        return {
-            "bookingId": self._booking_id
-        }
-
-
 def make_booking(run_data, replacement=False):
     dry_run = is_dry_run()
 
+    driver_note = run_data.get("driverNote")
+    if not isinstance(driver_note, str) or not driver_note.strip() or driver_note.strip().lower() == "nan":
+        driver_note = "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR"
     payload = {
         "capabilities": run_data.get("capabilities", []),
         "companyId": int(run_data.get("companyId", COMPANY_ID)),
@@ -187,13 +211,7 @@ def make_booking(run_data, replacement=False):
         "pickup": run_data["pickup"],
         "vias": run_data.get("vias", []),
         "destination": run_data["destination"],
-        "driverNote": (
-            run_data.get(
-                "driverNote",
-                "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR",
-            )
-            or "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR"
-        )[:250],
+        "driverNote": driver_note[:250],
         "name": run_data.get("name", "AUTO BOOKING"),
         "pickupDueTime": run_data.get(
             "pickupDueTime",
@@ -239,9 +257,9 @@ def make_booking(run_data, replacement=False):
             "raw": None,
         }
 
-    # Stop before HTTP requests or local booking-log access.
+    # Stop before claims, HTTP mutations, or status changes.
     if dry_run:
-        print("Dry run mode. No HTTP requests or local booking-log access.")
+        print("DRY RUN: Autocab booking creation prevented.")
         return {
             "status": None,
             "reason": "dry_run",
@@ -251,27 +269,21 @@ def make_booking(run_data, replacement=False):
             "raw": None,
         }
 
-    if not _ids(jrny_ids):
+    if len(_ids(jrny_ids)) != len(set(jrny_ids)):
         return _result("error", "invalid_journey_ids", jrny_ids)
 
-    row_id, blocked = claim_booking(jrny_ids, replacement)
+    row_id, blocked = claim_booking(
+        jrny_ids, replacement, cost_center=run_data.get("_cost_center", ""),
+        original_booking_id=run_data.get("_original_booking_id"),
+        event_ids=run_data.get("_event_ids", []),
+    )
     if blocked == "duplicate_group":
         print("Skipping an already booked group.")
         return _result("skipped", blocked, jrny_ids)
     if blocked:
         print(f"Booking held ({blocked}).")
-        ids = _text(_ids(jrny_ids))
-        send_alert(
-            "Booking held",
-            f"Journeys {ids} were NOT booked ("
-            + (
-                "they overlap a live booking. Cancel or accept the old one, then run: "
-                f"python resolve_booking.py release {ids}"
-                if blocked == "overlaps_live_booking"
-                else "a booking for them has an unknown outcome. Run: python resolve_booking.py list"
-            )
-            + ").",
-        )
+        send_alert("Booking held", f"Journeys {_text(_ids(jrny_ids))} were NOT booked ({blocked}). "
+                   "Check Autocab, then run: python resolve_booking.py list")
         return _result("held", blocked, jrny_ids)
 
     try:

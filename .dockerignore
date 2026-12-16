@@ -9,6 +9,11 @@ __pycache__
 xl_data
 json_data
 logs
+.test-postgres
+.pytest_cache
+.claude
+.agents
+.codex
 build
 dist
 *.spec

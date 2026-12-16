@@ -10,10 +10,11 @@ from requests.exceptions import RequestException
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from sqlalchemy import select, update
-from database.db_conn import UPDATES, load_pending, mark_jrny_ids_booked, service_date
-from database.pg_models import Booking
-from database.pg_models.enums import BookingStatus
+from database.db_conn import UPDATES, load_pending, mark_rows, matching_bookings, service_date
+from database.pg_models import Booking, JourneyEvent
+from database.pg_models.enums import BookingStatus, EventType, EventStatus
 from database.postgres import session_scope
+from send_email import send_alert
 
 # Constants
 uk_tz = timezone("Europe/London")
@@ -26,7 +27,7 @@ retry = Retry(
     total=2,
     backoff_factor=0.4,
     status_forcelist=[429, 500, 502, 503, 504],
-    allowed_methods=["GET", "POST", "DELETE"],
+    allowed_methods=["GET"],
     raise_on_status=False,
 )
 
@@ -54,7 +55,7 @@ def get_todays_bookings():
     return {str(b): [f"j_id {j}" for j in ids] for b, ids in rows}
 
 
-def update_booking_time(booking_id, new_time, jrny_ids):
+def update_booking_time(booking_id, new_time, jrny_ids, event_ids=()):
     # Stop before API requests or database status changes.
     if is_dry_run():
         print("DRY RUN: Autocab booking update prevented.")
@@ -75,11 +76,11 @@ def update_booking_time(booking_id, new_time, jrny_ids):
     payload_time = nt.isoformat()
     payload_time_utc = nt.astimezone(timezone("UTC")).isoformat()
 
+    submitted = False
     try:
         response = session.get(get_url,headers=headers,timeout=10)
 
         if response.status_code != 200:
-            mark_jrny_ids_booked(UPDATES,jrny_ids,"skipped")
             print(
                 "Failed to fetch Autocab booking details: "
                 f"HTTP {response.status_code}."
@@ -104,11 +105,15 @@ def update_booking_time(booking_id, new_time, jrny_ids):
         data["pickupDueTime"] = payload_time
         data["pickupDueTimeUtc"] = payload_time_utc
 
+        submitted = True
         update_response = session.post(get_url,headers=headers,json=data,timeout=10)
 
         success = update_response.status_code in (200, 201)
 
-        mark_jrny_ids_booked(UPDATES,jrny_ids,"updated" if success else "skipped")
+        if success:
+            mark_rows(UPDATES, event_ids, "updated")
+        elif update_response.status_code >= 500 or update_response.status_code == 408:
+            hold_events(event_ids, "time_update_unknown")
 
         if success:
             print("Autocab booking time updated.")
@@ -122,57 +127,54 @@ def update_booking_time(booking_id, new_time, jrny_ids):
         # Avoid printing patient data or request details.
         print("Autocab booking update failed; outcome may be unknown.")
 
-        mark_jrny_ids_booked(UPDATES,jrny_ids,"skipped")
+        if submitted:
+            hold_events(event_ids, "time_update_unknown")
                           
 
-def process_updates(jobs_to_update_df, booking_log):
-    jobs_to_update_df["unique_run"] = "j_id " + jobs_to_update_df["jrny_id"].astype(str)
+def hold_events(event_ids, reason):
+    if is_dry_run():
+        return
+    mark_rows(UPDATES, event_ids, "held")
+    send_alert("Booking update held", f"Events {', '.join(map(str, event_ids))}: {reason}. Check Autocab before resolving these events.")
 
-    booking_map_update = {}
-    for ur in jobs_to_update_df["unique_run"].dropna().unique():
-        booking_id = get_booking_id_for_jid(ur, booking_log)
-        if booking_id is not None:
-            booking_map_update[ur] = booking_id
 
-    latest_updates = find_latest_times(jobs_to_update_df, booking_map_update)
-
-    for booking_id, update_info in latest_updates.items():
-        if TEST_MODE:
-            new_time = shift_time_to_next_year(update_info["new_time"])
-        else:
-            new_time = update_info["new_time"]
-
-        # Clamp time to now if earlier so job is not updated to a past time which would cause errors
-        now_time = pd.to_datetime(new_time)
-        if now_time.tzinfo is None:
-            now_time = uk_tz.localize(now_time)
-        now_uk = datetime.now(uk_tz)
-        if now_time < now_uk:
-            now_time = now_uk
-
-        update_booking_time(booking_id, now_time.isoformat(), update_info["jrny_ids"])
+def process_updates(jobs_to_update_df, booking_log=None):
+    if jobs_to_update_df.empty:
+        return
+    groups = defaultdict(list)
+    with session_scope() as db:
+        for row in jobs_to_update_df.to_dict("records"):
+            matches = matching_bookings(db, service_date(), row["cost_center"], [int(row["jrny_id"])])
+            if len(matches) == 1 and matches[0].status == BookingStatus.BOOKED and matches[0].cost_center == row["cost_center"]:
+                groups[str(matches[0].autocab_booking_id)].append(row)
+            elif matches:
+                hold_events([row["id"]], "booking_outcome_or_membership_unknown")
+    for booking_id, rows in groups.items():
+        info = find_latest_times(pd.DataFrame(rows), {"all": booking_id})[booking_id]
+        new_time = shift_time_to_next_year(info["new_time"]) if TEST_MODE else info["new_time"]
+        nt = pd.to_datetime(new_time)
+        if nt.tzinfo is None:
+            nt = uk_tz.localize(nt)
+        nt = max(nt, datetime.now(uk_tz))
+        update_booking_time(booking_id, nt.isoformat(), info["jrny_ids"], info["event_ids"])
 
 
 def find_latest_times(df, booking_map):
-    df["formatted_time_dt"] = pd.to_datetime(df["formatted_time"])
-    booking_to_runs = defaultdict(list)
-
-    for unique_run, booking_id in booking_map.items():
-        booking_to_runs[booking_id].append(unique_run)
-
+    """Use source observation order, including changes to an earlier clock time."""
     results = {}
-    for booking_id, runs in booking_to_runs.items():
-        subset = df[df["unique_run"].isin(runs)]
+    for booking_id in set(booking_map.values()):
+        subset = df
+        if "unique_run" in df.columns:
+            runs = [run for run, bid in booking_map.items() if bid == booking_id]
+            subset = df[df["unique_run"].isin(runs)]
         if subset.empty:
             continue
-        latest = subset.loc[subset["formatted_time_dt"].idxmax()]
-        jrny_ids = [int(x) for x in subset["jrny_id"].dropna().tolist() if str(x).isdigit()]
+        latest = subset.sort_values("id").iloc[-1]
         results[booking_id] = {
             "new_time": latest["formatted_time"],
-            "unique_runs": runs,
-            "jrny_ids": jrny_ids,
+            "jrny_ids": list(subset["jrny_id"].astype(int)),
+            "event_ids": list(subset["id"].astype(int)),
         }
-
     return results
 
 
@@ -185,86 +187,74 @@ def get_booking_id_for_jid(jid, booking_log):
     return matches[-1] if matches else None
 
 
-def mark_booking_cancelled(autocab_booking_id):
+def mark_booking_cancelled(row_id, event_ids):
+    """Commit confirmation of the specific original and its cancellation events."""
     with session_scope() as db:
-        db.execute(
-            update(Booking)
-            .where(
-                Booking.autocab_booking_id == int(autocab_booking_id),
-                Booking.status == BookingStatus.BOOKED,
-            )
-            .values(status=BookingStatus.CANCELLED)
-        )
+        db.execute(update(Booking).where(
+            Booking.id == row_id, Booking.service_date == service_date(), Booking.status == BookingStatus.BOOKED,
+        ).values(status=BookingStatus.CANCELLED, last_error=None))
+        db.execute(update(JourneyEvent).where(
+            JourneyEvent.id.in_(event_ids), JourneyEvent.service_date == service_date(),
+            JourneyEvent.original_booking_id == row_id,
+            JourneyEvent.event_type.in_([EventType.CANCELLED, EventType.ABORTED]),
+        ).values(status=EventStatus.DONE))
 
 
-def process_cancel_jobs(jobs_to_cancel_df, booking_log):
-    # Stop before API requests or database status changes.
+def process_cancel_jobs(jobs_to_cancel_df, booking_log=None):
     if is_dry_run():
         print("DRY RUN: Autocab booking cancellations prevented.")
         return
-
     if jobs_to_cancel_df.empty:
         return
-
-    jobs_to_cancel_df = jobs_to_cancel_df.copy()
-
-    jobs_to_cancel_df["unique_run"] = (
-        "j_id " + jobs_to_cancel_df["jrny_id"].astype(str)
-    )
-
-    # Group journey references by booking to avoid repeated DELETEs.
-    booking_to_journeys = defaultdict(set)
-
-    for journey_reference in (
-        jobs_to_cancel_df["unique_run"].dropna().unique()
-    ):
-        booking_id = get_booking_id_for_jid(
-            journey_reference,
-            booking_log,
-        )
-
-        if booking_id is not None:
-            booking_to_journeys[booking_id].add(
-                journey_reference.removeprefix("j_id ")
-            )
-
-    headers = {
-        "Cache-Control": "no-cache",
-        "Ocp-Apim-Subscription-Key": AUTOCAB_API_KEY,
-    }
-
-    for booking_id, jrny_ids in booking_to_journeys.items():
-        cancel_url = f"{base_url}{booking_id}"
-
+    groups = defaultdict(list)
+    for event in jobs_to_cancel_df.to_dict("records"):
+        event_id = int(event["id"])
+        with session_scope() as db:
+            bound = event.get("original_booking_id")
+            original = db.get(Booking, int(bound)) if pd.notna(bound) else None
+            if original is None:
+                matches = matching_bookings(db, service_date(), event["cost_center"], [int(event["jrny_id"])])
+                if not matches:
+                    # No active or ambiguous create exists, and ingestion has
+                    # already excluded the cancelled journey from new claims.
+                    mark_rows(UPDATES, [event_id], "updated")
+                    continue
+                if len(matches) != 1:
+                    hold_events([event_id], "ambiguous_original_booking")
+                    continue
+                original = matches[0]
+            if original.service_date != service_date() or original.cost_center != event["cost_center"] or not original.jrny_ids:
+                hold_events([event_id], "original_membership_unknown")
+                continue
+            if original.status == BookingStatus.CANCELLED:
+                mark_rows(UPDATES, [event_id], "updated")
+                continue
+            if original.status != BookingStatus.BOOKED or not original.autocab_booking_id:
+                hold_events([event_id], "create_outcome_unknown")
+                continue
+            db.execute(update(JourneyEvent).where(JourneyEvent.id == event_id)
+                       .values(original_booking_id=original.id))
+            groups[(original.id, original.autocab_booking_id)].append(event_id)
+    headers = {"Cache-Control": "no-cache", "Ocp-Apim-Subscription-Key": AUTOCAB_API_KEY}
+    for (row_id, autocab_id), event_ids in groups.items():
         try:
-            response = session.delete(cancel_url,headers=headers,timeout=10)
+            response = session.delete(f"{base_url}{autocab_id}", headers=headers, timeout=10)
         except RequestException:
-            # Leave pending when cancellation is not confirmed.
-            print(
-                "Autocab cancellation request failed; "
-                "outcome may be unknown."
-            )
+            hold_events(event_ids, "cancellation_outcome_unknown")
             continue
-
-        if response.status_code == 404:
-            # Autocab no longer has it: nothing left to cancel, so don't retry forever.
-            print("Autocab booking already cancelled.")
-        elif response.status_code != 200:
-            print(
-                "Autocab booking cancellation failed: "
-                f"HTTP {response.status_code}."
-            )
-            continue
-        else:
+        if response.status_code == 200:
+            mark_booking_cancelled(row_id, event_ids)
             print("Autocab booking cancellation confirmed.")
-
-        mark_booking_cancelled(booking_id)
-        mark_jrny_ids_booked(UPDATES, sorted(jrny_ids), "updated")
+        elif response.status_code in (404, 408):
+            # A missing booking is not proof that this specific booking was
+            # cancelled. The operator can confirm with resolve_booking.py.
+            hold_events(event_ids, f"cancellation_http_{response.status_code}")
+        else:
+            print(f"Autocab cancellation failed: HTTP {response.status_code}; remains pending.")
 
 
 def main():
     # Step 1: Reload any booking that need to be processed (not marked as updated/skipped)
-    booking_log = get_todays_bookings()
     combined_df = load_pending(UPDATES)
 
     if combined_df.empty:
@@ -285,9 +275,9 @@ def main():
 
 
     print(f"Jobs to Update:{len(jobs_to_update_df)}")
-    process_updates(jobs_to_update_df, booking_log)
     print(f"Jobs to Cancel:{len(jobs_to_cancel_df)}")
-    process_cancel_jobs(jobs_to_cancel_df, booking_log)
+    process_cancel_jobs(jobs_to_cancel_df)
+    process_updates(jobs_to_update_df)
 
 
 if __name__ == "__main__":

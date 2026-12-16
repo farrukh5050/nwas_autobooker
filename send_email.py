@@ -2,21 +2,9 @@ import os
 import smtplib
 from email.mime.text import MIMEText
 from html import escape
-import sys
-from pathlib import Path
 from dotenv import load_dotenv
 
-# Ensure dotenv works inside PyInstaller .exe
-if getattr(sys, "frozen", False):
-    # running in a bundle
-    base_path = Path(getattr(sys, "_MEIPASS"))  # temporary folder where .env gets extracted
-else:
-    # running in normal Python
-    base_path = Path(__file__).parent
-
-dotenv_path = base_path / ".env"
-
-load_dotenv(dotenv_path)
+load_dotenv()
 
 company = (
     "Scotts NWAS Portal"
@@ -24,29 +12,9 @@ company = (
     else "StreetCars NWAS Portal"
 )
 
-EMAIL_PASSWORD = str(os.getenv("EMAIL_PASSWORD"))
+EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
 CC_RAW = os.getenv("CC", "") 
 cc = [email.strip() for email in CC_RAW.split(",") if email.strip()]
-
-def send_mail(query, jrny_id=None):
-    subject = "Ghost failed to resolve address"
-
-    body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; font-size: 16px; color: #333333;">
-        <p style="font-size: 22px; font-weight: bold; color: #1565c0;">
-            {escape(company)}
-        </p>
-        <p style="font-weight: bold; color: #c62828;">
-            Ghost could not resolve the address:
-        </p>
-        <p>{escape(str(query))}</p>
-    """
-    if jrny_id:
-        body += f"<p><strong>Journey ID:</strong> {escape(str(jrny_id))}</p>"
-    body += "</body></html>"
-    _deliver(subject, body)
-
 
 def send_alert(subject, message):
     """Operational alert. Journey ids and reasons only: no patient details."""
@@ -60,6 +28,8 @@ def send_alert(subject, message):
 
 
 def _deliver(subject, body):
+    if os.getenv("DRY_RUN", "true").strip().lower() not in {"false", "0", "no"}:
+        return
     smtp_server = "secure.emailsrvr.com"
     smtp_port = 465
     user = "farakh@streetcars.co.uk"

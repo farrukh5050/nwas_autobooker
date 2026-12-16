@@ -34,6 +34,8 @@ def engine():
     alembic("upgrade", "head")
     eng = create_engine(URL.replace("postgresql://", "postgresql+psycopg://", 1))
     yield eng
+    with eng.begin() as c:
+        c.execute(text("TRUNCATE journeys, journey_events, bookings CASCADE"))
     eng.dispose()
     alembic("downgrade", "base")
 

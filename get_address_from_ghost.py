@@ -1,8 +1,6 @@
 import os
 import requests
 import json
-from pathlib import Path
-import sys
 import re
 from dotenv import load_dotenv
 from sqlalchemy import select, update, func
@@ -10,19 +8,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from database.pg_models import AddressCache
 from database.postgres import session_scope
 from database.reference import apply_ghost_name
-from send_email import send_mail
 from here_routing_v8 import generate_json_from_df
-from database.db_conn import JOURNEYS, REBOOKS, mark_jrny_ids_booked, load_pending as load_jobs_to_process
+from database.db_conn import JOURNEYS, REBOOKS, load_pending as load_jobs_to_process
+from database.reference import _cache as reference_cache
 
-# Ensure dotenv works inside PyInstaller .exe
-if getattr(sys, "frozen", False):
-    base_path = Path(sys.executable).parent
-else:
-    base_path = Path(__file__).parent
-
-dotenv_path = base_path / ".env"
-
-load_dotenv(dotenv_path)
+load_dotenv()
 
 AUTOCAB_API_KEY = str(os.getenv("AUTOCAB_API_KEY"))
 BASE_URL = "https://autocab-api.azure-api.net/booking/v1/addressFromText"
@@ -148,72 +138,75 @@ def store_address_key(keys, result):
         run_memo[k] = result
 
 
-def fetch_address(db_name, query, jrny_id):
-    q_original = (query or "").strip()
+POSTCODE_RE = re.compile(r"\b(?:[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}|GIR\s*0AA)\b", re.IGNORECASE)
+
+
+def postcode_in(value):
+    match = POSTCODE_RE.search(str(value or ""))
+    return re.sub(r"\s+", "", match.group()).upper() if match else ""
+
+
+def address_matches(result, canonical_query, requested_postcode=""):
+    if not result:
+        return False
+    coord = result.get("coordinate") or {}
+    try:
+        lat, lng = float(coord["latitude"]), float(coord["longitude"])
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    expected = requested_postcode or postcode_in(canonical_query)
+    actual = postcode_in(result.get("postCode")) or postcode_in(result.get("text"))
+    return bool(result.get("text")) and (not expected or expected == actual)
+
+
+def fetch_address(db_name, query, jrny_id, requested_postcode=""):
+    q_original = str(query or "").strip()
     if not q_original:
         return None
-
     q = apply_ghost_name(q_original)
+    # A deliberate hospital alias may change the address/postcode. Validate
+    # against its canonical postcode when present, rather than the old one.
+    expected = postcode_in(q) if q != q_original else (postcode_in(requested_postcode) or postcode_in(q))
     keys = [q_original] if q == q_original else [q_original, q]
-
-    # within-run memo
-    for k in keys:
-        if k in run_memo:
-            return run_memo[k]
-
-    # SQLite cache
+    for key in keys:
+        if key in run_memo and address_matches(run_memo[key], q, expected):
+            return run_memo[key]
     cached, present = db_lookup(keys)
-    if cached:
+    if address_matches(cached, q, expected):
         db_touch(list(present))
-        # backfill any missing alias so future runs hit on either key
-        for k in keys:
-            if k not in present:
-                db_insert(k, cached)
-            run_memo[k] = cached
+        for key in keys:
+            run_memo[key] = cached
         return cached
 
     def resolve(data):
         candidates = data if isinstance(data, list) else [data]
         for item in candidates:
-            if isinstance(item, dict) and item.get("coordinate"):
-                return normalize_place_payload(item)
-        for item in candidates:
-            if isinstance(item, dict) and item.get("placeID"):
+            if not isinstance(item, dict):
+                continue
+            result = normalize_place_payload(item) if item.get("coordinate") else None
+            if not result and item.get("placeID"):
                 result = fetch_address_by_place_id(item["placeID"])
-                if result:
-                    return result
-        for item in candidates:
-            if isinstance(item, dict) and item.get("fullAddress"):
-                return normalize_place_payload(item["fullAddress"])
+            if not result and item.get("fullAddress"):
+                result = normalize_place_payload(item["fullAddress"])
+            if address_matches(result, q, expected):
+                return result
         return None
 
-    # try addressFromText
-    try:
-        response = session.get(BASE_URL, params={"text": q}, timeout=10)
-        if response.status_code == 200:
-            result = resolve(response.json())
-            if result:
-                store_address_key(keys, result)
-                return result
-    except Exception as e:
-        print(f"[WARN] addressFromText failed: {type(e).__name__}")
-
-    # fallback to lookupAddress
-    try:
-        response = session.get(ADDRESS_LOOKUP_URL, params={"text": q}, timeout=10)
-        if response.status_code == 200:
-            result = resolve(response.json())
-            if result:
-                store_address_key(keys, result)
-                return result
-    except Exception as e:
-        print(f"[WARN] lookupAddress failed: {type(e).__name__}")
-
-    print(f"[WARN] Could not resolve address for journey {jrny_id}")
-    mark_jrny_ids_booked(db_name, [jrny_id], status="skipped")
-
-    send_mail(q_original, jrny_id)
-
+    for url in (BASE_URL, ADDRESS_LOOKUP_URL):
+        try:
+            response = session.get(url, params={"text": q}, timeout=10)
+            if response.status_code == 200:
+                result = resolve(response.json())
+                if result:
+                    store_address_key(keys, result)
+                    return result
+        except (requests.RequestException, ValueError, TypeError):
+            print("Address lookup failed; group will be held if unresolved.")
+    print(f"Could not resolve a validated address for journey {jrny_id}.")
+    # The caller holds the complete group, using exact queue row IDs. In a
+    # dry-run it reports the issue without status changes or failure emails.
     return None
 
 
@@ -268,8 +261,8 @@ def process_file(jobs_df, db_name):
     jobs_df["to_norm"] = jobs_df["to_address"].apply(normalize_address)
 
     for idx, row in jobs_df.iterrows():
-        from_place = fetch_address(db_name, row["from_norm"], row.get("jrny_id"))
-        to_place = fetch_address(db_name, row["to_norm"], row.get("jrny_id"))
+        from_place = fetch_address(db_name, row["from_norm"], row.get("jrny_id"), row.get("from_postcode", ""))
+        to_place = fetch_address(db_name, row["to_norm"], row.get("jrny_id"), row.get("to_postcode", ""))
         if from_place:
             jobs_df.at[idx, "g_from"] = from_place.get("text", "")
             jobs_df.at[idx, "from_coord"] = extract_coordinates(from_place)
@@ -297,6 +290,8 @@ def process_file(jobs_df, db_name):
 
 
 def main():
+    run_memo.clear()
+    reference_cache.clear()
     queues = (
         (JOURNEYS, "normal journeys"),
         (REBOOKS, "replacement journeys"),

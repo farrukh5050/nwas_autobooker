@@ -4,11 +4,9 @@ import random
 from datetime import datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo  # Python 3.9+
 
-# === Tasks ===
-from book_taxis import recover_stale_bookings
-from get_nwas_data import main as run_nwas
-from get_address_from_ghost import main as run_ghost
-from update_booking_time import main as update_booking_time
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # === Config ===
 TZ = ZoneInfo("Europe/London")
@@ -18,16 +16,33 @@ INTERVAL_MINUTES = 5
 # ROLE splits the work: the NWAS site is UK-only, so "scraper" runs on a UK host and
 # "worker" (everything else) runs on Railway. "all" runs both, as on the old Windows app.
 ROLE = os.getenv("ROLE", "all")
-SCRAPER = [("run_nwas", run_nwas)]
-WORKER = [
-    ("recover_stale_bookings", recover_stale_bookings),
-    ("run_ghost", run_ghost),
-    ("update_booking_time", update_booking_time),
-]
-TASKS = {"scraper": SCRAPER, "worker": WORKER, "all": SCRAPER + WORKER}
-LOG_MAX_BYTES = 2_000_000
-LOG_BACKUP_COUNT = 5
 JITTER_MAX_SECONDS = 1.5
+
+def load_tasks():
+    """Validate the selected role before importing its dependencies."""
+    if ROLE not in {"scraper", "worker", "all"}:
+        raise SystemExit(f"ROLE must be scraper, worker or all, not {ROLE!r}")
+    required = ["DATABASE_URL"]
+    if ROLE in {"scraper", "all"}:
+        required += ["NWAS_USERNAME", "NWAS_PASSWORD"]
+    if ROLE in {"worker", "all"}:
+        required += ["AUTOCAB_API_KEY", "HERE_API_KEY", "CUSTOMER_ID"]
+    missing = [name for name in required if not os.getenv(name, "").strip()]
+    if missing:
+        raise SystemExit("Missing settings: " + ", ".join(missing))
+    tasks = []
+    if ROLE in {"scraper", "all"}:
+        from get_nwas_data import main as run_nwas
+        tasks.append(("run_nwas", run_nwas))
+    if ROLE in {"worker", "all"}:
+        from book_taxis import is_dry_run, recover_stale_bookings
+        from get_address_from_ghost import main as run_ghost
+        from update_booking_time import main as update_booking_time
+        is_dry_run()  # Reject malformed flags before the scheduler starts.
+        tasks += [("recover_stale_bookings", recover_stale_bookings),
+                  ("update_booking_time", update_booking_time), ("run_ghost", run_ghost)]
+    return tasks
+
 
 # === Time helpers ===
 def now() -> datetime:
@@ -66,8 +81,7 @@ def capped_sleep(seconds: float) -> None:
 
 # === Main loop ===
 def main() -> None:
-    if ROLE not in TASKS:
-        raise SystemExit(f"ROLE must be scraper, worker or all, not {ROLE!r}")
+    tasks = load_tasks()
     interval_seconds = INTERVAL_MINUTES * 60
 
     try:
@@ -81,7 +95,7 @@ def main() -> None:
                 capped_sleep(wait)
                 continue
 
-            for name, fn in TASKS[ROLE]:
+            for name, fn in tasks:
                 try:
                     fn()
                 except SystemExit as e:  # don't let sys.exit kill the scheduler

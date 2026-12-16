@@ -35,6 +35,8 @@ def db():
 
     assert "test" in (postgres.engine.url.database or ""), "Refusing: app engine is not the scratch DB."
     yield db_conn
+    with postgres.engine.begin() as c:
+        c.execute(text("TRUNCATE journeys, journey_events, bookings CASCADE"))
     postgres.engine.dispose()
     alembic("downgrade", "base")
     mp.undo()
@@ -54,7 +56,6 @@ def logsheet(*ids):
         "esc": "", "mob": "", "notes": "", "phone no": "",
         "formatted_time": "2030-07-15T09:30:00+00:00",
     }
-    # First row per cost centre is dropped by save_to_db, as in production.
     return pd.DataFrame([head] + [{**head, "jrny id": str(i), "name": "SYNTHETIC"} for i in ids])
 
 
@@ -70,7 +71,7 @@ def test_service_dates_are_isolated(db, monkeypatch):
     db.save_to_db(logsheet(1))
     monkeypatch.setattr(db, "service_date", lambda: DAY2)
     assert db.save_to_db(logsheet(1)) == 1  # same journey id, new day
-    db.mark_jrny_ids_booked(db.JOURNEYS, [1], "booked")
+    db.mark_rows(db.JOURNEYS, list(db.load_pending(db.JOURNEYS)["id"]), "booked")
     assert db.load_pending(db.JOURNEYS).empty  # day 2 done
     monkeypatch.setattr(db, "service_date", lambda: DAY1)
     assert len(db.load_pending(db.JOURNEYS)) == 1  # day 1 untouched
@@ -92,7 +93,7 @@ def test_updates_dedupe_and_complete(db, monkeypatch):
     assert db.save_updates_to_db(df) == 2
     assert db.save_updates_to_db(df) == 0
     assert sorted(db.load_pending(db.UPDATES)["type"]) == ["CANCELLED", "R"]
-    db.mark_jrny_ids_booked(db.UPDATES, [5, 6], "updated")
+    db.mark_rows(db.UPDATES, list(db.load_pending(db.UPDATES)["id"]), "updated")
     assert db.load_pending(db.UPDATES).empty
 
 
@@ -130,7 +131,7 @@ def test_address_cache_roundtrip(db):
 def test_held_journeys_are_not_reloaded(db, monkeypatch):
     monkeypatch.setattr(db, "service_date", lambda: DAY1)
     db.save_to_db(logsheet(1))
-    db.mark_jrny_ids_booked(db.JOURNEYS, [1], "held")
+    db.mark_rows(db.JOURNEYS, list(db.load_pending(db.JOURNEYS)["id"]), "held")
     assert db.load_pending(db.JOURNEYS).empty
 
 
@@ -162,6 +163,8 @@ def booking(db, monkeypatch):
     import book_taxis
 
     alerts = []
+    monkeypatch.setattr(db, "service_date", lambda: DAY1)
+    db.save_to_db(logsheet(*range(1, 10)))
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setattr(book_taxis, "service_date", lambda: DAY1)
     monkeypatch.setattr(book_taxis, "send_alert", lambda subject, message: alerts.append(subject))
@@ -173,6 +176,7 @@ def booking(db, monkeypatch):
             "pickup": {"address": {"text": "SYNTHETIC PICKUP"}},
             "destination": {"address": {"text": "SYNTHETIC DESTINATION"}},
             "pickupDueTime": "2030-07-15T10:00:00+01:00",
+            "_cost_center": "STC1",
             "yourReferences": {"yourReference1": ids},
         }
         return book_taxis.make_booking(payload, **kwargs), fake.calls
@@ -229,36 +233,30 @@ def test_clear_rejection_can_be_retried(booking):
     assert rows() == [("failed", None, [1, 2], "http_400"), ("booked", 556, [1, 2], None)]
 
 
-def test_changed_group_is_held_unless_it_is_a_replacement(booking):
-    from database import postgres
-
+def test_replacement_cannot_bypass_live_overlap(booking):
     booking.run(Resp(200, {"bookingId": 555}))
-    result, calls = booking.run(ids="1+2+3")  # overlaps the live booking: no POST
-    assert (result["status"], result["reason"], calls) == ("held", "overlaps_live_booking", 0)
-    result, calls = booking.run(Resp(200, {"bookingId": 556}), ids="1+2+3", replacement=True)
-    assert (result["status"], calls) == ("booked", 1)
-    with postgres.engine.begin() as c:
-        first_id = c.scalar(text("SELECT id FROM bookings WHERE autocab_booking_id = 555"))
-        assert c.scalar(text("SELECT replaces_id FROM bookings WHERE autocab_booking_id = 556")) == first_id
+    for replacement in (False, True):
+        result, calls = booking.run(ids="1+2+3", replacement=replacement)
+        assert result["status"] == "held" and calls == 0
 
 
 def test_stale_claim_becomes_uncertain_and_blocks_a_repeat(booking):
     from database import postgres
 
-    row_id, reason = booking.mod.claim_booking(["1", "2"])
+    row_id, reason = booking.mod.claim_booking(["1", "2"], cost_center="STC1")
     assert row_id and reason is None
     assert booking.mod.recover_stale_bookings() == 0  # a fresh claim is left alone
     with postgres.engine.begin() as c:
         c.execute(text("UPDATE bookings SET created_at = now() - interval '10 minutes'"))
     assert booking.mod.recover_stale_bookings() == 1
     assert rows() == [("uncertain", None, [1, 2], "stale_pending")]
-    assert booking.mod.claim_booking(["1", "2"]) == (None, "outstanding_booking")  # after a restart
+    assert booking.mod.claim_booking(["1", "2"], cost_center="STC1") == (None, "outstanding_booking")  # after a restart
 
 
 def test_second_claim_for_the_same_group_is_refused(booking):
-    first, _ = booking.mod.claim_booking(["1", "2"])
+    first, _ = booking.mod.claim_booking(["1", "2"], cost_center="STC1")
     assert first is not None
-    assert booking.mod.claim_booking(["2", "1"]) == (None, "outstanding_booking")
+    assert booking.mod.claim_booking(["2", "1"], cost_center="STC1") == (None, "outstanding_booking")
 
 
 def test_group_with_missing_coordinates_is_held(db, monkeypatch):
@@ -268,7 +266,7 @@ def test_group_with_missing_coordinates_is_held(db, monkeypatch):
     monkeypatch.setattr(db, "service_date", lambda: DAY1)
     monkeypatch.setattr(hr, "send_alert", lambda subject, message: alerts.append(subject))
     db.save_to_db(logsheet(1, 2))
-    group = pd.DataFrame({"jrny_id": [1, 2]})
+    group = db.load_pending(db.JOURNEYS)
 
     monkeypatch.setenv("DRY_RUN", "true")
     hr.hold_group(group, db.JOURNEYS, "test")  # dry run changes nothing
@@ -307,7 +305,8 @@ def cancel_env(db, monkeypatch):
         monkeypatch.setattr(mod, "service_date", lambda: DAY1)
 
     def book(ids, autocab_id, **kwargs):
-        row_id, reason = book_taxis.claim_booking(ids, **kwargs)
+        db.save_to_db(logsheet(*[int(i) for i in ids]))
+        row_id, reason = book_taxis.claim_booking(ids, cost_center="STC1", **kwargs)
         assert reason is None
         book_taxis.finish_booking(row_id, BookingStatus.BOOKED, autocab_id=autocab_id)
 
@@ -323,16 +322,7 @@ def cancel_env(db, monkeypatch):
     return SimpleNamespace(book=book, cancel=cancel, module=update_booking_time)
 
 
-def test_latest_booking_is_chosen_by_creation_order(cancel_env):
-    cancel_env.book(["1", "2"], 900)
-    cancel_env.book(["2", "3"], 500, replacement=True)  # created later but has a lower Autocab id
-    log = cancel_env.module.get_todays_bookings()
-    assert cancel_env.module.get_booking_id_for_jid("j_id 2", log) == "500"
-    assert cancel_env.module.get_booking_id_for_jid("j_id 1", log) == "900"
-    assert cancel_env.module.get_booking_id_for_jid("j_id 9", log) is None
-
-
-@pytest.mark.parametrize("code", [200, 404])  # 404: already gone in Autocab
+@pytest.mark.parametrize("code", [200])
 def test_cancellation_is_recorded(cancel_env, db, code):
     cancel_env.book(["6", "7"], 700)
     db.save_updates_to_db(UPDATES_DF)

@@ -18,6 +18,7 @@ venv/
 xl_data/
 json_data/
 logs/
+.test-postgres/
 
 # Build output
 build/

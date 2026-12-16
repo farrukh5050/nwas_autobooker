@@ -1,7 +1,5 @@
 
 from enum import Enum
-from sqlalchemy import Enum as SAEnum
-from enum import Enum
 
 from sqlalchemy import Enum as SAEnum
 
