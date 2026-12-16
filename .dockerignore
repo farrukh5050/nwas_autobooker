@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+__pycache__
+*.pyc
+*.db
+*.sqlite*
+xl_data
+json_data
+logs
+build
+dist
+*.spec
+test
+MIGRATION_REVIEW.md

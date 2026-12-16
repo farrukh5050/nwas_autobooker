@@ -1,22 +1,21 @@
 import os
-import json
 import pandas as pd
 import requests
 from datetime import datetime, timedelta
+from book_taxis import is_dry_run
 from pytz import timezone
 from dateutil.parser import isoparse
 from collections import defaultdict
-from pathlib import Path
 from requests.exceptions import RequestException
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from sqlalchemy import select, func
-from database.database import session_scope
-from database.models import UpdateLogsheet
-from database.db_conn import mark_jrny_ids_booked
+from sqlalchemy import select, update
+from database.db_conn import UPDATES, load_pending, mark_jrny_ids_booked, service_date
+from database.pg_models import Booking
+from database.pg_models.enums import BookingStatus
+from database.postgres import session_scope
 
 # Constants
-log_dir = Path("json_data/bookings_log")
 uk_tz = timezone("Europe/London")
 base_url = "https://autocab-api.azure-api.net/booking/v1/booking/"
 session = requests.Session()
@@ -43,26 +42,33 @@ def shift_time_to_next_year(iso_datetime_str):
         return (dt + timedelta(days=365)).isoformat()
 
 
-def get_today_json():
-    today_str = datetime.now(uk_tz).strftime("%Y-%m-%d")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    booking_log_path = log_dir / f"bookings_log_{today_str}.json"
-    try:
-        with open(booking_log_path, "r", encoding="utf-8") as f:
-            content = f.read()
-            return json.loads(content) if content.strip() else {}
-    except FileNotFoundError:
-        return {}
+def get_todays_bookings():
+    """Today's live bookings, oldest first, as {autocab_booking_id: ["j_id N", ...]}."""
+    with session_scope() as db:
+        rows = db.execute(
+            select(Booking.autocab_booking_id, Booking.jrny_ids).where(
+                Booking.service_date == service_date(),
+                Booking.status == BookingStatus.BOOKED,
+            ).order_by(Booking.id)
+        ).all()
+    return {str(b): [f"j_id {j}" for j in ids] for b, ids in rows}
 
 
 def update_booking_time(booking_id, new_time, jrny_ids):
+    # Stop before API requests or database status changes.
+    if is_dry_run():
+        print("DRY RUN: Autocab booking update prevented.")
+        return
+
     get_url = f"{base_url}{booking_id}"
+
     headers = {
         "Cache-Control": "no-cache",
         "Ocp-Apim-Subscription-Key": AUTOCAB_API_KEY,
     }
 
     nt = pd.to_datetime(new_time)
+
     if nt.tzinfo is None:
         nt = uk_tz.localize(nt)
 
@@ -70,31 +76,53 @@ def update_booking_time(booking_id, new_time, jrny_ids):
     payload_time_utc = nt.astimezone(timezone("UTC")).isoformat()
 
     try:
-        response = session.get(get_url, headers=headers, timeout=10)
+        response = session.get(get_url,headers=headers,timeout=10)
+
         if response.status_code != 200:
-            mark_jrny_ids_booked(UpdateLogsheet, jrny_ids, "skipped")
-            print(f"Failed to fetch booking details for ID: {booking_id}")
+            mark_jrny_ids_booked(UPDATES,jrny_ids,"skipped")
+            print(
+                "Failed to fetch Autocab booking details: "
+                f"HTTP {response.status_code}."
+            )
             return
 
         data = response.json()
-        # check if the capabilities has [38] in it, if it does then that means this a wheelchair job and we should keep it as a wheelchair job and remove [35] if it exists
+
+        if not isinstance(data, dict):
+            print("Autocab returned an unexpected booking response.")
+            return
+
+        # Preserve existing behaviour: remove capability 35,
+        # retaining wheelchair capability 38 when present.
         capabilities = data.get("capabilities") or []
-        # Remove 35
-        capabilities = [cap for cap in capabilities if cap != 35]
-        data["capabilities"] = capabilities
+        data["capabilities"] = [
+            capability
+            for capability in capabilities
+            if capability != 35
+        ]
+
         data["pickupDueTime"] = payload_time
         data["pickupDueTimeUtc"] = payload_time_utc
 
-        response2 = session.post(get_url, headers=headers, json=data, timeout=10)
-        ok = response2.status_code in (200, 201)
+        update_response = session.post(get_url,headers=headers,json=data,timeout=10)
 
-        mark_jrny_ids_booked(UpdateLogsheet, jrny_ids, "updated" if ok else "skipped")
-        print(f"{'Updated' if ok else 'Failed to update'} booking ID: {booking_id}")
+        success = update_response.status_code in (200, 201)
 
-    except Exception as e:
-        print(f"Error occurred while updating booking ID: {booking_id}")
-        print(f"Error details: {e}")
-        mark_jrny_ids_booked(UpdateLogsheet, jrny_ids, "skipped")
+        mark_jrny_ids_booked(UPDATES,jrny_ids,"updated" if success else "skipped")
+
+        if success:
+            print("Autocab booking time updated.")
+        else:
+            print(
+                "Autocab booking update failed: "
+                f"HTTP {update_response.status_code}."
+            )
+
+    except Exception:
+        # Avoid printing patient data or request details.
+        print("Autocab booking update failed; outcome may be unknown.")
+
+        mark_jrny_ids_booked(UPDATES,jrny_ids,"skipped")
                           
 
 def process_updates(jobs_to_update_df, booking_log):
@@ -149,62 +177,95 @@ def find_latest_times(df, booking_map):
 
 
 def get_booking_id_for_jid(jid, booking_log):
-    """
-    Return the highest (latest) booking ID that contains the given j_id.
-    Assumes newer bookings have higher booking ID numbers.
-    """
-    matching_ids = [
-        int(booking_id) for booking_id, jids in booking_log.items() if jid in jids
-    ]
+    """Return the most recently created booking that contains the given j_id.
 
-    if not matching_ids:
-        return None
+    booking_log is in creation order (see get_todays_bookings), so the last match is the latest.
+    """
+    matches = [booking_id for booking_id, jids in booking_log.items() if jid in jids]
+    return matches[-1] if matches else None
 
-    return str(max(matching_ids))
+
+def mark_booking_cancelled(autocab_booking_id):
+    with session_scope() as db:
+        db.execute(
+            update(Booking)
+            .where(
+                Booking.autocab_booking_id == int(autocab_booking_id),
+                Booking.status == BookingStatus.BOOKED,
+            )
+            .values(status=BookingStatus.CANCELLED)
+        )
 
 
 def process_cancel_jobs(jobs_to_cancel_df, booking_log):
-    jobs_to_cancel_df["unique_run"] = "j_id " + jobs_to_cancel_df["jrny_id"].astype(str)
-    booking_map = {}
+    # Stop before API requests or database status changes.
+    if is_dry_run():
+        print("DRY RUN: Autocab booking cancellations prevented.")
+        return
 
-    for _, row in jobs_to_cancel_df.iterrows():
-        ur = row["unique_run"]
-        booking_id = get_booking_id_for_jid(ur, booking_log)
-        if booking_id:
-            booking_map[ur] = booking_id
+    if jobs_to_cancel_df.empty:
+        return
 
-    for booking_id in booking_map.values():
-        del_url = f"{base_url}{booking_id}"
-        headers = {
-            "Cache-Control": "no-cache",
-            "Ocp-Apim-Subscription-Key": AUTOCAB_API_KEY,
-        }
+    jobs_to_cancel_df = jobs_to_cancel_df.copy()
+
+    jobs_to_cancel_df["unique_run"] = (
+        "j_id " + jobs_to_cancel_df["jrny_id"].astype(str)
+    )
+
+    # Group journey references by booking to avoid repeated DELETEs.
+    booking_to_journeys = defaultdict(set)
+
+    for journey_reference in (
+        jobs_to_cancel_df["unique_run"].dropna().unique()
+    ):
+        booking_id = get_booking_id_for_jid(
+            journey_reference,
+            booking_log,
+        )
+
+        if booking_id is not None:
+            booking_to_journeys[booking_id].add(
+                journey_reference.removeprefix("j_id ")
+            )
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Ocp-Apim-Subscription-Key": AUTOCAB_API_KEY,
+    }
+
+    for booking_id, jrny_ids in booking_to_journeys.items():
+        cancel_url = f"{base_url}{booking_id}"
+
         try:
-            response = session.delete(del_url, headers=headers, timeout=10)
-            if response.status_code != 200:
-                print(f"Failed to cancel booking ID {booking_id}")
-            else:
-                print(f"Cancelled booking ID {booking_id}")
-        except RequestException as e:
-            print(f"Exception while cancelling booking ID {booking_id}: {e}")
+            response = session.delete(cancel_url,headers=headers,timeout=10)
+        except RequestException:
+            # Leave pending when cancellation is not confirmed.
+            print(
+                "Autocab cancellation request failed; "
+                "outcome may be unknown."
+            )
+            continue
 
-    jrny_ids = [key.replace("j_id ", "") for key in booking_map.keys()]
-    mark_jrny_ids_booked(UpdateLogsheet, jrny_ids, "updated")
+        if response.status_code == 404:
+            # Autocab no longer has it: nothing left to cancel, so don't retry forever.
+            print("Autocab booking already cancelled.")
+        elif response.status_code != 200:
+            print(
+                "Autocab booking cancellation failed: "
+                f"HTTP {response.status_code}."
+            )
+            continue
+        else:
+            print("Autocab booking cancellation confirmed.")
 
-
-def load_jobs_to_process():
-    with session_scope() as session:
-        status_norm = func.lower(func.trim(func.coalesce(UpdateLogsheet.status, "")))
-        columns = [c for c in UpdateLogsheet.__table__.columns]
-        stmt = select(*columns).where(status_norm.notin_(["updated", "skipped"]))
-        results = session.execute(stmt).mappings().all()
-        return pd.DataFrame(results)
+        mark_booking_cancelled(booking_id)
+        mark_jrny_ids_booked(UPDATES, sorted(jrny_ids), "updated")
 
 
 def main():
     # Step 1: Reload any booking that need to be processed (not marked as updated/skipped)
-    booking_log = get_today_json()
-    combined_df = load_jobs_to_process()
+    booking_log = get_todays_bookings()
+    combined_df = load_pending(UPDATES)
 
     if combined_df.empty:
         print("No jobs to update or cancel.")

@@ -4,10 +4,9 @@ import time
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from datetime import date, datetime
+from datetime import datetime
 from io import StringIO
 import pandas as pd
-from openpyxl import Workbook
 from dotenv import load_dotenv
 from pathlib import Path
 from selenium.common.exceptions import (
@@ -17,12 +16,10 @@ from selenium.common.exceptions import (
     TimeoutException,
 )
 import sys
-import base64
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from database.db_conn import save_to_db, save_updates_to_db, save_rebooks_to_db
-from database.database import init_db, init_sqlite
+from database.db_conn import save_to_db, save_updates_to_db, save_rebooks_to_db, service_date
 from selenium.webdriver.chrome.service import Service
 
 # Constants
@@ -34,28 +31,21 @@ RUN_COLUMN = "run"  # Ensure this matches the column containing cost centers
 COLS_TO_DROP = ["age", "cat", "description", "time", "cost_center"]
 UPDATE_COLS_TO_DROP = ["time", "cost_center"]
 
-# Load only the bookings_log .env beside the application directory.
-if getattr(sys, "frozen", False):
-    app_dir = Path(sys.executable).resolve().parent
-else:
-    app_dir = Path(__file__).resolve().parent
-
-dotenv_path = app_dir / "json_data" / "bookings_log" / ".env"
-if not dotenv_path.is_file():
-    print(f"Environment file not found: {dotenv_path}")
-    sys.exit(1)
-
-load_dotenv(dotenv_path, override=True)
-print(f"Loaded environment from {dotenv_path}")
-
-username = os.getenv("NWAS_USERNAME")
-password = os.getenv("NWAS_PASSWORD")
-if not username or not password:
-    print(
-        f"NWAS_USERNAME or NWAS_PASSWORD not set in {dotenv_path}."
+def load_nwas_credentials():
+    app_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
     )
-    sys.exit(1)
+    dotenv_path = app_dir / "json_data" / "bookings_log" / ".env"
+    if dotenv_path.is_file():
+        load_dotenv(dotenv_path, override=True)
 
+    username = os.getenv("NWAS_USERNAME")
+    password = os.getenv("NWAS_PASSWORD")
+    if not username or not password:
+        raise RuntimeError("NWAS_USERNAME or NWAS_PASSWORD is not set.")
+    return username, password
 
 def wait_for_page_ready(driver, timeout=PAGE_TIMEOUT):
     """Wait until the document has finished loading (ASP.NET postbacks included)."""
@@ -175,6 +165,7 @@ def open_chrome_and_login():
     driver = webdriver.Chrome(service=service, options=chrome_options)
 
     try:
+        username, password = load_nwas_credentials()
         driver.get("https://ptsed.nwas.nhs.uk/")
         find_visible(driver, By.ID, "txtUsername").send_keys(str(username))
         find_visible(driver, By.ID, "txtPassword").send_keys(str(password))
@@ -201,7 +192,7 @@ def open_chrome_and_login():
 
         # continue normal flow if successful
         date_input.clear()
-        date_input.send_keys(date.today().strftime("%d%m%Y"))
+        date_input.send_keys(service_date().strftime("%d%m%Y"))
         close_datepicker(driver)
 
         # Aborted/cancelled journeys are what drive the update + rebook steps,
@@ -257,36 +248,6 @@ def close_driver(driver):
         print("WebDriver closed.")
     except Exception:
         print("WebDriver closing encountered an issue.")
-
-
-def check_today_date(existing_data, filename):
-    """Delete the Excel file if any date is not today's date."""
-    if existing_data:
-        first_sheet = list(existing_data.keys())[0]
-        first_sheet_df = existing_data[first_sheet]
-
-        if not first_sheet_df.empty and "formatted_time" in first_sheet_df.columns:
-            try:
-                formatted_dates = pd.to_datetime(
-                    first_sheet_df["formatted_time"], errors="coerce"
-                ).dt.date.dropna()
-
-                today = date.today()
-
-                if not all(d == today for d in formatted_dates):
-
-                    if os.path.exists(filename):
-                        os.remove(filename)
-                    wb = Workbook()
-                    wb.save(filename)
-                    print("Excel file successfully reset.")
-                    return True  # File was reset
-
-            except Exception as e:
-                print(f"Error checking dates in formatted_time: {e}")
-                return False
-
-    return False  # No reset needed
 
 
 def format_time_string(raw_time):
@@ -360,8 +321,6 @@ def clean_table(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
-    init_sqlite()
-    init_db()
     driver = open_chrome_and_login()
 
     try:
@@ -380,7 +339,7 @@ def main():
     except ValueError:
         print("No tables found.")
     except Exception as e:
-        print(f"Unexpected error: {e}")
+        print(f"Unexpected error: {type(e).__name__}")
     finally:
         close_driver(driver)
 

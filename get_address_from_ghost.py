@@ -1,18 +1,18 @@
 import os
 import requests
 import json
-import pandas as pd
-import sqlite3
 from pathlib import Path
 import sys
 import re
-from database.models import NwasLogsheet, RebookJobs
 from dotenv import load_dotenv
-from sqlalchemy import select, func
+from sqlalchemy import select, update, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from database.pg_models import AddressCache
+from database.postgres import session_scope
+from database.reference import apply_ghost_name
 from send_email import send_mail
-from database.database import session_scope
 from here_routing_v8 import generate_json_from_df
-from database.db_conn import mark_jrny_ids_booked
+from database.db_conn import JOURNEYS, REBOOKS, mark_jrny_ids_booked, load_pending as load_jobs_to_process
 
 # Ensure dotenv works inside PyInstaller .exe
 if getattr(sys, "frozen", False):
@@ -38,110 +38,60 @@ session.headers.update(
     }
 )
 
-CACHE_DB = "xl_data/address_cache.db"
-
-# Persistent connection in autocommit mode — writes hit disk immediately.
-cache_conn = sqlite3.connect(CACHE_DB, isolation_level=None)
-cache_conn.execute(
-    """
-    CREATE TABLE IF NOT EXISTS addresses (
-        query TEXT PRIMARY KEY,
-        text TEXT,
-        lat REAL,
-        lng REAL,
-        zone_id INTEGER,
-        zone_name TEXT,
-        postCode TEXT,
-        town TEXT,
-        last_used DATE
-    )
-    """
-)
-
 # In-memory cache for the lifetime of this Python process.
 # Under run_all.py this persists across scheduler cycles.
 run_memo: dict[str, dict] = {}
 
+
 def row_to_result(row):
     return {
-        "text": row[0],
-        "coordinate": {"latitude": row[1], "longitude": row[2]},
-        "zone": {"id": row[3], "name": row[4]},
-        "postCode": row[5],
-        "town": row[6],
+        "text": row.text,
+        "coordinate": {"latitude": row.lat, "longitude": row.lng},
+        "zone": {"id": row.zone_id, "name": row.zone_name},
+        "postCode": row.post_code,
+        "town": row.town,
     }
 
 
 def db_lookup(keys):
     """Return (result, set_of_keys_present_in_db) for the given candidate keys."""
-    placeholders = ",".join("?" * len(keys))
-    rows = cache_conn.execute(
-        f"SELECT query, text, lat, lng, zone_id, zone_name, postCode, town "
-        f"FROM addresses WHERE query IN ({placeholders})",
-        keys,
-    ).fetchall()
-    if not rows:
-        return None, set()
-    return row_to_result(rows[0][1:]), {r[0] for r in rows}
+    with session_scope() as db:
+        rows = db.scalars(select(AddressCache).where(AddressCache.query.in_(keys))).all()
+        if not rows:
+            return None, set()
+        return row_to_result(rows[0]), {r.query for r in rows}
 
 
 def db_touch(keys):
     if not keys:
         return
-    placeholders = ",".join("?" * len(keys))
-    cache_conn.execute(
-        f"UPDATE addresses SET last_used = DATE('now') WHERE query IN ({placeholders})",
-        keys,
-    )
+    with session_scope() as db:
+        db.execute(
+            update(AddressCache)
+            .where(AddressCache.query.in_(keys))
+            .values(last_used=func.current_date())
+        )
 
 
 def db_insert(query, result):
     coord = result.get("coordinate") or {}
     zone = result.get("zone") or {}
-    cache_conn.execute(
-        """
-        INSERT OR REPLACE INTO addresses
-        (query, text, lat, lng, zone_id, zone_name, postCode, town, last_used)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, DATE('now'))
-        """,
-        (
-            query,
-            result.get("text", ""),
-            coord.get("latitude"),
-            coord.get("longitude"),
-            zone.get("id"),
-            zone.get("name"),
-            result.get("postCode", ""),
-            result.get("town", ""),
-        ),
+    values = dict(
+        text=result.get("text", ""),
+        lat=coord.get("latitude"),
+        lng=coord.get("longitude"),
+        zone_id=zone.get("id"),
+        zone_name=zone.get("name"),
+        post_code=result.get("postCode", ""),
+        town=result.get("town", ""),
+        last_used=func.current_date(),
     )
-
-
-# Load ghost names Excel and build map (once)
-hospital_names_path = base_path / "xl_data" / "hospital names.xlsx"
-try:
-    ghost_name_df = pd.read_excel(hospital_names_path, engine="openpyxl")
-    ghost_name_map = {
-        str(row["pts name"]).strip().lower(): str(row["ghost name"]).strip()
-        for _, row in ghost_name_df.iterrows()
-        if pd.notna(row.get("pts name")) and pd.notna(row.get("ghost name"))
-    }
-except Exception as e:
-    print(f"[WARN] Failed to load ghost names from {hospital_names_path}: {e}")
-    ghost_name_map = {}
-
-
-def apply_ghost_name(name: str):
-    """Return a canonical ghost name if `name` matches/contains any PTS name."""
-    if not isinstance(name, str):
-        return name
-    name_clean = name.strip().lower()
-    if name_clean in ghost_name_map:
-        return ghost_name_map[name_clean]
-    for pts_name in sorted(ghost_name_map.keys(), key=len, reverse=True):
-        if pts_name and pts_name in name_clean:
-            return ghost_name_map[pts_name]
-    return name
+    with session_scope() as db:
+        db.execute(
+            pg_insert(AddressCache)
+            .values(query=query, **values)
+            .on_conflict_do_update(index_elements=["query"], set_=values)
+        )
 
 
 def normalize_place_payload(p):
@@ -182,11 +132,11 @@ def fetch_address_by_place_id(place_id: str):
     try:
         r = session.get(PLACE_ID_URL, params={"placeId": place_id}, timeout=10)
     except Exception as e:
-        print(f"[WARN] placeId lookup failed: {type(e).__name__}: {e}")
+        print(f"[WARN] placeId lookup failed: {type(e).__name__}")
         return None
 
     if r.status_code != 200:
-        print(f"[WARN] placeId lookup got {r.status_code}: {r.text[:200]}")
+        print(f"[WARN] placeId lookup got HTTP {r.status_code}")
         return None
 
     return normalize_place_payload(r.json())
@@ -246,7 +196,7 @@ def fetch_address(db_name, query, jrny_id):
                 store_address_key(keys, result)
                 return result
     except Exception as e:
-        print(f"[WARN] addressFromText failed: {e}")
+        print(f"[WARN] addressFromText failed: {type(e).__name__}")
 
     # fallback to lookupAddress
     try:
@@ -257,9 +207,9 @@ def fetch_address(db_name, query, jrny_id):
                 store_address_key(keys, result)
                 return result
     except Exception as e:
-        print(f"[WARN] lookupAddress failed: {e}")
+        print(f"[WARN] lookupAddress failed: {type(e).__name__}")
 
-    print(f"[WARN] Could not resolve address: {q_original}")
+    print(f"[WARN] Could not resolve address for journey {jrny_id}")
     mark_jrny_ids_booked(db_name, [jrny_id], status="skipped")
 
     send_mail(q_original, jrny_id)
@@ -346,27 +296,23 @@ def process_file(jobs_df, db_name):
     generate_json_from_df(jobs_df, db_name)
 
 
-def load_jobs_to_process(db_name):
-    with session_scope() as session:
-        status_norm = func.lower(func.trim(func.coalesce(db_name.status, "")))
-        columns = [c for c in db_name.__table__.columns]
-        stmt = select(*columns).where(status_norm.notin_(["booked", "skipped"]))
-        results = session.execute(stmt).mappings().all()
-        return pd.DataFrame(results)
-
-
 def main():
-    jobs_df = load_jobs_to_process(NwasLogsheet)
-    if jobs_df.empty:
-        print("No unbooked jobs found in the database.")
-        return
-    process_file(jobs_df, db_name=NwasLogsheet)  # Pass the DataFrame to be processed and enriched
+    queues = (
+        (JOURNEYS, "normal journeys"),
+        (REBOOKS, "replacement journeys"),
+    )
 
-    jobs_to_rebook_df = load_jobs_to_process(RebookJobs)
-    if jobs_to_rebook_df.empty:
-        print("No jobs to rebook found in the database.")
-        return
-    process_file(jobs_to_rebook_df, db_name=RebookJobs)  # Process rebook jobs as well
+    for db_model, description in queues:
+        jobs_df = load_jobs_to_process(db_model)
+
+        if jobs_df.empty:
+            print(f"No pending {description}.")
+            continue
+
+        process_file(
+            jobs_df,
+            db_name=db_model,
+        )
 
 if __name__ == "__main__":
     main()

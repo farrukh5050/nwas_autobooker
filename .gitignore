@@ -1,6 +1,25 @@
-json_data/
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Patient and booking data
 xl_data/
+json_data/
+logs/
+
+# Build output
 build/
 dist/
-.env*
-__pycache__/
+*.spec

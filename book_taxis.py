@@ -1,28 +1,18 @@
 import os
 import random
-import pandas as pd
 import requests
-import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
-import sys
-from pathlib import Path
 from pytz import timezone
-import tempfile
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError
+from database.db_conn import service_date
+from database.pg_models import Booking
+from database.pg_models.enums import BookingStatus
+from database.postgres import session_scope
+from send_email import send_alert
 
-# Ensure dotenv works inside PyInstaller .exe
-if getattr(sys, "frozen", False):
-    # Running inside PyInstaller bundle
-    base_path = Path(sys.executable).parent
-else:
-    # Running normally
-    base_path = Path(__file__).parent
-
-
-
-# Load environment variables
-dotenv_path = base_path / ".env"
-load_dotenv(dotenv_path)
+load_dotenv()
 
 AUTOCAB_API_KEY = str(os.getenv("AUTOCAB_API_KEY"))
 COMPANY_ID = int(os.getenv("COMPANY_ID", "1"))
@@ -50,72 +40,129 @@ session.headers.update(
     }
 )
 
-def _today_log_path():
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    log_dir = "json_data/bookings_log"
-    os.makedirs(log_dir, exist_ok=True)
-    return os.path.join(log_dir, f"bookings_log_{today_str}.json")
+def is_dry_run():
+    """Default to dry-run and reject invalid configuration."""
+    value = os.getenv("DRY_RUN", "true").strip().lower()
 
+    if value in {"true", "1", "yes"}:
+        return True
 
-def has_already_booked_group(jrny_ids):
-    """
-    Return True only if the *exact same set* of jrny_ids has already been booked today.
-    """
-    path = _today_log_path()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-            booking_log = json.loads(content) if content.strip() else {}
-    except FileNotFoundError:
+    if value in {"false", "0", "no"}:
         return False
 
-    jrny_id_set = {("j_id " + str(jid)).strip() for jid in jrny_ids}
-
-    # log maps booking_id -> list of "j_id X"
-    for booked_j_ids in booking_log.values():
-        if set(booked_j_ids) == jrny_id_set:
-            return True
-    return False
+    raise ValueError(
+        f"Invalid DRY_RUN value: {value}\n" 
+        "DRY_RUN must be true/false, 1/0, or yes/no.")
 
 
-def log_booking(jrny_ids, booking_id):
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    log_dir = "json_data/bookings_log"
-    os.makedirs(log_dir, exist_ok=True)  # Ensure folder exists
+LIVE = (BookingStatus.PENDING, BookingStatus.BOOKED, BookingStatus.UNCERTAIN)
+STALE_AFTER = timedelta(minutes=5)  # a claim older than this was left by a dead process (POST timeout is 10s)
 
-    log_path = os.path.join(log_dir, f"bookings_log_{today_str}.json")
 
+def _ids(jrny_ids):
+    return sorted({int(j) for j in jrny_ids if str(j).strip().isdigit()})
+
+
+def _text(ids):
+    return ", ".join(str(i) for i in ids)
+
+
+def claim_booking(jrny_ids, replacement=False):
+    """Commit the intent to book BEFORE calling Autocab.
+
+    Returns (booking_row_id, None) when this caller may submit, otherwise (None, reason).
+    """
+    ids = _ids(jrny_ids)
+    day = service_date()
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            content = f.read()
-            booking_log = json.loads(content) if content.strip() else {}
-    except FileNotFoundError:
-        booking_log = {}
+        with session_scope() as db:
+            # One claim at a time per day, so overlap checks cannot race each other.
+            db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": day.toordinal()})
+            live = db.execute(
+                select(Booking.id, Booking.jrny_ids, Booking.status).where(
+                    Booking.service_date == day,
+                    Booking.status.in_(LIVE),
+                    Booking.jrny_ids.overlap(ids),
+                )
+            ).all()
+            for _, members, status in live:
+                if members == ids:
+                    return None, "duplicate_group" if status == BookingStatus.BOOKED else "outstanding_booking"
+            if any(status != BookingStatus.BOOKED for _, _, status in live):
+                return None, "outstanding_booking"
+            if live and not replacement:
+                return None, "overlaps_live_booking"
 
-    # Ensure booking_id is a string for consistent JSON keys
-    booking_id_str = str(booking_id)
+            failed_before = db.scalar(
+                select(func.count()).select_from(Booking).where(
+                    Booking.service_date == day,
+                    Booking.jrny_ids == ids,
+                    Booking.status == BookingStatus.FAILED,
+                )
+            )
+            booking = Booking(
+                service_date=day,
+                status=BookingStatus.PENDING,
+                jrny_ids=ids,
+                attempts=failed_before + 1,
+                replaces_id=max((b for b, _, _ in live), default=None),
+            )
+            db.add(booking)
+            db.flush()
+            return booking.id, None
+    except IntegrityError:  # the unique index caught a concurrent identical claim
+        return None, "outstanding_booking"
 
-    # Add new j_ids to this booking_id
-    existing = set(booking_log.get(booking_id_str, []))
-    new = {"j_id " + str(jid) for jid in jrny_ids}
-    combined = list(existing.union(new))
 
-    # Update log
-    booking_log[booking_id_str] = combined
+def finish_booking(row_id, status, autocab_id=None, reason=None):
+    with session_scope() as db:
+        db.execute(
+            update(Booking)
+            .where(Booking.id == row_id)
+            .values(status=status, autocab_booking_id=autocab_id, last_error=reason)
+        )
 
-    # Replace the log only after the complete JSON has been written.
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=log_dir,
-                                         suffix=".tmp", delete=False) as f:
-            temp_path = f.name
-            json.dump(booking_log, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, log_path)
-    finally:
-        if temp_path is not None and os.path.exists(temp_path):
-            os.unlink(temp_path)
+
+def recover_stale_bookings():
+    """A claim left PENDING by a dead process may already be in Autocab: mark it uncertain and alert."""
+    cutoff = datetime.now(timezone("UTC")) - STALE_AFTER
+    with session_scope() as db:
+        rows = db.execute(
+            update(Booking)
+            .where(Booking.status == BookingStatus.PENDING, Booking.created_at < cutoff)
+            .values(status=BookingStatus.UNCERTAIN, last_error="stale_pending")
+            .returning(Booking.id, Booking.jrny_ids)
+        ).all()
+    for row_id, ids in rows:
+        send_alert(
+            "Booking outcome unknown",
+            f"Journeys {_text(ids)} (booking row {row_id}): the worker stopped before confirming the booking. "
+            "Check Autocab, then run: python resolve_booking.py list",
+        )
+    return len(rows)
+
+
+def _result(status, reason, jrny_ids, booking_id=None, status_code=None):
+    return {
+        "status": status,
+        "reason": reason,
+        "bookingId": booking_id,
+        "jrny_ids": jrny_ids,
+        "status_code": status_code,
+        "raw": None,
+    }
+
+
+def _uncertain(row_id, jrny_ids, reason, status_code=None):
+    # Never print exception details: they can contain request information.
+    print(f"Autocab booking outcome unknown ({reason}); held for review.")
+    finish_booking(row_id, BookingStatus.UNCERTAIN, reason=reason)
+    send_alert(
+        "Booking outcome unknown",
+        f"Journeys {_text(_ids(jrny_ids))}: Autocab gave no confirmed answer ({reason}). "
+        "Check Autocab, then run: python resolve_booking.py list",
+    )
+    return _result("held", reason, jrny_ids, status_code=status_code)
 
 
 class FakeResponse:
@@ -130,138 +177,126 @@ class FakeResponse:
         }
 
 
-def make_booking(run_data):
-    capabilities = run_data.get("capabilities", [])
+def make_booking(run_data, replacement=False):
+    dry_run = is_dry_run()
+
     payload = {
-        "capabilities": capabilities,
+        "capabilities": run_data.get("capabilities", []),
         "companyId": int(run_data.get("companyId", COMPANY_ID)),
         "customerId": run_data.get("customerId", CUSTOMER_ID),
         "pickup": run_data["pickup"],
         "vias": run_data.get("vias", []),
         "destination": run_data["destination"],
         "driverNote": (
-            run_data.get("driverNote", "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR")
+            run_data.get(
+                "driverNote",
+                "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR",
+            )
             or "PLEASE GO INSIDE / PLEASE KNOCK ON DOOR"
         )[:250],
         "name": run_data.get("name", "AUTO BOOKING"),
         "pickupDueTime": run_data.get(
-            "pickupDueTime", datetime.now().isoformat()
+            "pickupDueTime",
+            datetime.now().isoformat(),
         ),
-        "yourReferences": run_data.get("yourReferences", {"yourReference1": ""}),
+        "yourReferences": run_data.get(
+            "yourReferences",
+            {"yourReference1": ""},
+        ),
         "telephoneNumber": run_data.get("telephoneNumber", ""),
         "officeNote": run_data.get("officeNote", ""),
         "hold": run_data.get("hold", True),
-        "driverConstraints": run_data.get("driverConstraints", {
-            "forbiddenDrivers": FORBIDDEN_DRIVERS.copy(),
-            "requestedDrivers": REQUESTED_DRIVERS.copy(),
-        }),
-        "vehicleConstraints": run_data.get("vehicleConstraints", {
-            "forbiddenVehicles": FORBIDDEN_VEHICLES.copy(),
-            "requestedVehicles": REQUESTED_VEHICLES.copy(),
-        }),
+        "driverConstraints": run_data.get(
+            "driverConstraints",
+            {
+                "forbiddenDrivers": FORBIDDEN_DRIVERS.copy(),
+                "requestedDrivers": REQUESTED_DRIVERS.copy(),
+            },
+        ),
+        "vehicleConstraints": run_data.get(
+            "vehicleConstraints",
+            {
+                "forbiddenVehicles": FORBIDDEN_VEHICLES.copy(),
+                "requestedVehicles": REQUESTED_VEHICLES.copy(),
+            },
+        ),
     }
 
-    your_ref_string = payload["yourReferences"]["yourReference1"]
-    jrny_ids = [r.strip() for r in your_ref_string.split("+") if r.strip()]
+    reference = payload["yourReferences"]["yourReference1"]
+    jrny_ids = [
+        value.strip()
+        for value in reference.split("+")
+        if value.strip()
+    ]
 
-    if has_already_booked_group(jrny_ids):
-        print(f"Skipping booking; identical journey group already booked today: {jrny_ids}")
+    if not jrny_ids:
         return {
-            "status": "skipped",
-            "reason": "duplicate_group",
+            "status": "error",
+            "reason": "missing_journey_ids",
+            "bookingId": None,
+            "jrny_ids": [],
+            "status_code": None,
+            "raw": None,
+        }
+
+    # Stop before HTTP requests or local booking-log access.
+    if dry_run:
+        print("Dry run mode. No HTTP requests or local booking-log access.")
+        return {
+            "status": None,
+            "reason": "dry_run",
             "bookingId": None,
             "jrny_ids": jrny_ids,
             "status_code": None,
             "raw": None,
         }
 
+    if not _ids(jrny_ids):
+        return _result("error", "invalid_journey_ids", jrny_ids)
+
+    row_id, blocked = claim_booking(jrny_ids, replacement)
+    if blocked == "duplicate_group":
+        print("Skipping an already booked group.")
+        return _result("skipped", blocked, jrny_ids)
+    if blocked:
+        print(f"Booking held ({blocked}).")
+        ids = _text(_ids(jrny_ids))
+        send_alert(
+            "Booking held",
+            f"Journeys {ids} were NOT booked ("
+            + (
+                "they overlap a live booking. Cancel or accept the old one, then run: "
+                f"python resolve_booking.py release {ids}"
+                if blocked == "overlaps_live_booking"
+                else "a booking for them has an unknown outcome. Run: python resolve_booking.py list"
+            )
+            + ").",
+        )
+        return _result("held", blocked, jrny_ids)
+
     try:
         response = session.post(booking_url, json=payload, timeout=10)
-        # response = FakeResponse()  # Use fake response for testing without hitting real API
-        print(f"Booking response: {response.status_code} - {response.text}")
-    except requests.exceptions.RequestException as e:
-        print(f"API request error: {e}")
-        return {
-            "status": "error",
-            "reason": "request_exception",
-            "bookingId": None,
-            "jrny_ids": jrny_ids,
-            "status_code": None,
-            "raw": str(e),
-        }
+    except requests.exceptions.RequestException:
+        return _uncertain(row_id, jrny_ids, "request_exception")
 
-    if response.status_code not in (200, 201):
-        return {
-            "status": "error",
-            "reason": "http_error",
-            "bookingId": None,
-            "jrny_ids": jrny_ids,
-            "status_code": response.status_code,
-            "raw": response.text,
-        }
+    code = response.status_code
+    if code not in (200, 201):
+        print(f"Autocab booking request returned HTTP {code}.")
+        if 400 <= code < 500 and code != 408:  # clearly rejected, safe to retry later
+            finish_booking(row_id, BookingStatus.FAILED, reason=f"http_{code}")
+            return _result("error", "http_error", jrny_ids, status_code=code)
+        return _uncertain(row_id, jrny_ids, f"http_{code}", code)  # 5xx/408: it may have been accepted
 
     try:
-        response_data = response.json()
-    except Exception as e:
-        return {
-            "status": "error",
-            "reason": "bad_json",
-            "bookingId": None,
-            "jrny_ids": jrny_ids,
-            "status_code": response.status_code,
-            "raw": response.text,
-        }
+        data = response.json()
+    except ValueError:
+        return _uncertain(row_id, jrny_ids, "bad_json", code)
 
-    booking_id = response_data.get("bookingId") or response_data.get("id")
-    if not booking_id:
-        return {
-            "status": "error",
-            "reason": "missing_booking_id",
-            "bookingId": None,
-            "jrny_ids": jrny_ids,
-            "status_code": response.status_code,
-            "raw": response_data,
-        }
+    booking_id = (data.get("bookingId") or data.get("id")) if isinstance(data, dict) else None
+    try:
+        autocab_id = int(booking_id)
+    except (TypeError, ValueError):
+        return _uncertain(row_id, jrny_ids, "missing_booking_id", code)
 
-    # log successful booking with booking_id and associated jrny_ids
-    log_booking(jrny_ids, booking_id)
-
-    return {
-        "status": "booked",
-        "reason": None,
-        "bookingId": booking_id,
-        "jrny_ids": jrny_ids,
-        "status_code": response.status_code,
-        "raw": response_data,
-    }
-
-
-def main():
-    # Load routing output JSON
-    with open("json_data/ORS_routed_output.json", "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    print("Starting job booking process...\n")
-    skipped = 0
-    success = 0
-
-    for run_name, details in data.items():
-        error_msg = details.get("error")
-        if error_msg:
-            print(f"Skipping {run_name} due to error: {error_msg}")
-            skipped += 1
-            continue
-
-        try:
-            make_booking(details)
-            success += 1
-        except Exception as e:
-            print(f"booking failed: {e}")
-
-    print("\nAll bookings processed.")
-    print(f"Successful: {success}")
-    print(f"Skipped or failed: {skipped}")
-
-
-if __name__ == "__main__":
-    main()
+    finish_booking(row_id, BookingStatus.BOOKED, autocab_id=autocab_id)
+    return _result("booked", None, jrny_ids, booking_id, code)

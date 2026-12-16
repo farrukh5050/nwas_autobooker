@@ -45,7 +45,21 @@ def send_mail(query, jrny_id=None):
     if jrny_id:
         body += f"<p><strong>Journey ID:</strong> {escape(str(jrny_id))}</p>"
     body += "</body></html>"
+    _deliver(subject, body)
 
+
+def send_alert(subject, message):
+    """Operational alert. Journey ids and reasons only: no patient details."""
+    body = (
+        '<html><body style="font-family: Arial, sans-serif; font-size: 16px; color: #333333;">'
+        f'<p style="font-size: 22px; font-weight: bold; color: #1565c0;">{escape(company)}</p>'
+        f'<p style="font-weight: bold; color: #c62828;">{escape(subject)}</p>'
+        f"<p>{escape(message)}</p></body></html>"
+    )
+    _deliver(subject, body)
+
+
+def _deliver(subject, body):
     smtp_server = "secure.emailsrvr.com"
     smtp_port = 465
     user = "farakh@streetcars.co.uk"

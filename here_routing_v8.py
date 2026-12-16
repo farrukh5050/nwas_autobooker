@@ -1,14 +1,14 @@
 import os
-import traceback
 import requests
 import pandas as pd
 import json
 from datetime import datetime, timedelta
 from geopy.distance import geodesic
 import re
-from datetime import timedelta
-from book_taxis import make_booking
-from database.db_conn import mark_jrny_ids_booked
+from book_taxis import is_dry_run, make_booking
+from send_email import send_alert
+from database.db_conn import REBOOKS, mark_jrny_ids_booked
+from database.reference import apply_ghost_name, get_time_adjustment
 import sys
 from pathlib import Path
 from dotenv import load_dotenv
@@ -50,42 +50,11 @@ POSTCODE_RE = re.compile(
 )
 
 
-ghost_name_df = pd.read_excel("xl_data/hospital names.xlsx")
-time_adjust_df = pd.read_excel("xl_data/time_adjust.xlsx")
-output_path = "json_data/ORS_routed_output.json"
-
-ghost_name_map = {
-    str(row["pts name"]).strip().lower(): str(row["ghost name"]).strip()
-    for _, row in ghost_name_df.iterrows()
-    if pd.notna(row["pts name"]) and pd.notna(row["ghost name"])
-}
-
-time_adjust_map = {
-    str(row["name"].strip()): (
-        str(row["address"].strip()),
-        int(row["time adjust"]),
-    )
-    for _, row in time_adjust_df.iterrows()
-}
-
-
 def shift_datetime_one_year(value):
     try:
         return value.replace(year=value.year + 1)
     except ValueError:
         return value.replace(month=2, day=28, year=value.year + 1)
-
-
-def apply_ghost_name(name):
-    if not isinstance(name, str):
-        return name
-    name_clean = name.strip().lower()
-    if name_clean in ghost_name_map:
-        return ghost_name_map[name_clean]
-    for pts_name in sorted(ghost_name_map.keys(), key=len, reverse=True):
-        if pts_name in name_clean:
-            return ghost_name_map[pts_name]
-    return name
 
 
 def trim_address_text(text, town="", post_code=""):
@@ -149,9 +118,9 @@ def is_hospital(address):
         "turnberg building",
         "irving building",
         "octagon house",
-        "Radcliffe Primary Care",
-        "Rochdale Infirmary",
-        "MANCHESTER ROYAL INFIRMARY"
+        "radcliffe primary care",
+        "rochdale infirmary",
+        "manchester royal infirmary",
     ]
     return any(k in address_lower for k in keywords)
 
@@ -245,18 +214,28 @@ def build_metadata(passengers):
     # now we return extra_phones as well
     return names, primary_phone, job_note, refs, extra_phones
 
+def has_w1_mobility(passengers) -> bool:
+    """Return whether a booking group contains W1 or EW1 mobility."""
+    return any(
+        passenger.get("mob") in ("W1", "EW1")
+        for passenger in passengers
+    )
 
-def adjust_pickup_time(passengers, pickup_is_hospital, destination_is_hospital, pickup_coord, dest_coord, pickup_text, shift_year=False,):
+
+def adjust_pickup_time(passengers,pickup_is_hospital,destination_is_hospital,pickup_coord,dest_coord,pickup_text,*,has_w1: bool,shift_year=False):
     passenger_times = [
-        (p, pd.to_datetime(p.get("formatted_time")))
-        for p in passengers
-        if pd.notna(p.get("formatted_time"))
+        (passenger, pd.to_datetime(passenger.get("formatted_time")))
+        for passenger in passengers
+        if pd.notna(passenger.get("formatted_time"))
     ]
 
     times = [
-        t for p, t in passenger_times
+        passenger_time
+        for passenger, passenger_time in passenger_times
         if not pickup_is_hospital
-        or apply_ghost_name(str(p.get("from_address", ""))) == pickup_text
+        or apply_ghost_name(
+            str(passenger.get("from_address", ""))
+        ) == pickup_text
     ]
 
     if not times:
@@ -276,26 +255,37 @@ def adjust_pickup_time(passengers, pickup_is_hospital, destination_is_hospital, 
             if pickup_coord and dest_coord
             else 0
         )
-        base_time -= timedelta(minutes=60 if distance > 10 else 45)
 
-    has_w1 = any(p for p in passengers if p.get("mob") in ("W1", "EW1"))
+        base_time -= timedelta(
+            minutes=60 if distance > 10 else 45
+        )
 
+    # Use the mobility result already calculated for this group.
     if has_w1:
         base_time -= timedelta(minutes=40)
 
-    for p in passengers:
-        p_name = str(p.get("name", "")).strip()
-        p_from = str(p.get("from_address", "")).strip().lower()
+    for passenger in passengers:
+        passenger_name = str(
+            passenger.get("name", "")
+        ).strip()
 
-        mapped = time_adjust_map.get(p_name)
-        if mapped:
-            mapped_addr, minutes = mapped
-            if str(mapped_addr).strip().lower() == p_from:
+        from_address = str(
+            passenger.get("from_address", "")
+        ).strip().lower()
+
+        adjustment = get_time_adjustment(passenger_name)
+
+        if adjustment:
+            mapped_address, minutes = adjustment
+
+            if (
+                str(mapped_address).strip().lower()
+                == from_address
+            ):
                 base_time += timedelta(minutes=minutes)
                 break
 
     return base_time.isoformat()
-
 
 def find_optimal_route_from_coords(run_df):
     HERE_API_KEY = os.getenv("HERE_API_KEY")
@@ -403,13 +393,13 @@ def find_optimal_route_from_coords(run_df):
 
     response = requests.get(API_URL, params=params, timeout=10)
     if response.status_code != 200:
-        raise Exception(f"HERE API error: {response.status_code} — {response.text}")
+        raise Exception(f"HERE API error: HTTP {response.status_code}")
 
     data = response.json()
     if isinstance(data, dict) and "results" in data:
         sequence = data["results"][0].get("waypoints", [])
     else:
-        raise Exception(f"Unexpected API response format: {type(data)} — {data}")
+        raise Exception("Unexpected HERE API response format")
 
     coord_index_map = {
         (round(wp["coord"][0], 7), round(wp["coord"][1], 7)): wp
@@ -513,14 +503,12 @@ def build_office_note(passengers, extra_phones, appt_time, pickup_is_hospital):
     return " | ".join(parts)
 
 
-def get_capabilities(passengers, pickup_is_hospital, destination_is_hospital=False):
-    # check if any of the passaengers has a W1 or EW1 in the mob capability
-    has_w1 = any(p for p in passengers if p.get("mob") in ("W1", "EW1"))
-
+def get_capabilities(pickup_is_hospital: bool,destination_is_hospital: bool,*,has_w1: bool):
+    """Build capabilities using the group's mobility result."""
     if pickup_is_hospital and destination_is_hospital:
         return [38] if has_w1 else []
 
-    capabilities = []
+    capabilities: list[int] = []
 
     if pickup_is_hospital:
         capabilities.extend(CAPABILITIES)
@@ -536,10 +524,34 @@ def build_runs_to_process(unique_run, run_df):
     if len(specials) <= 1:
         return [(unique_run, run_df)]
 
-    return [
+    # Each escorted passenger travels alone; everyone else in the run shares one extra booking.
+    runs = [
         (f"{unique_run}_{chr(65 + i)}", run_df.loc[[idx]])
         for i, idx in enumerate(specials.index)
     ]
+    rest = run_df.drop(specials.index)
+    if not rest.empty:
+        runs.append((f"{unique_run}_{chr(65 + len(runs))}", rest))
+    return runs
+
+
+def has_missing_coordinates(rdf):
+    """True if any passenger has no usable pickup or drop-off coordinates."""
+    return bool(rdf["from_coord_parsed"].isna().any() or rdf["to_coord_parsed"].isna().any())
+
+
+def hold_group(rdf, db_name, reason):
+    """Don't book this group: mark its journeys held and tell the operator."""
+    ids = sorted({int(i) for i in rdf["jrny_id"].dropna()})
+    print(f"Booking held ({reason}).")
+    if is_dry_run():
+        return
+    mark_jrny_ids_booked(db_name, ids, "held")
+    send_alert(
+        "Booking held",
+        f"Journeys {', '.join(map(str, ids))} were NOT booked ({reason}). "
+        f"Fix it, then run: python resolve_booking.py release {' '.join(map(str, ids))}",
+    )
 
 
 def find_matching_row_by_coord(rdf, coord, coord_column):
@@ -632,35 +644,52 @@ def enrich_routing_points(rdf, routing):
     return routing
 
 
-def get_pickup_due_time(passengers, routing):
-    pickup_text = routing["pickup"]["address"]["text"]
-    pickup_coord = routing["pickup"]["address"]["coordinate"]
-    dest_coord = routing["destination"]["address"]["coordinate"]
+def get_pickup_due_time(passengers,routing,*,has_w1: bool):
+
+    pickup_address = routing["pickup"]["address"]
+    destination_address = routing["destination"]["address"]
+
+    pickup_text = pickup_address["text"]
+    destination_text = destination_address["text"]
+
+    pickup_coord = pickup_address["coordinate"]
+    destination_coord = destination_address["coordinate"]
+
     pickup_is_hospital = is_hospital(pickup_text)
-    destination_text = routing["destination"]["address"]["text"]
     destination_is_hospital = is_hospital(destination_text)
 
-    pickup_due_time = adjust_pickup_time(passengers, 
-        pickup_is_hospital, 
-        destination_is_hospital, 
-        (pickup_coord["latitude"], pickup_coord["longitude"]),
-        (dest_coord["latitude"], dest_coord["longitude"]),
-        pickup_text,
+    pickup_due_time = adjust_pickup_time(
+        passengers=passengers,
+        pickup_is_hospital=pickup_is_hospital,
+        destination_is_hospital=destination_is_hospital,
+        pickup_coord=(
+            pickup_coord["latitude"],
+            pickup_coord["longitude"],
+        ),
+        dest_coord=(
+            destination_coord["latitude"],
+            destination_coord["longitude"],
+        ),
+        pickup_text=pickup_text,
+        has_w1=has_w1,
         shift_year=TEST_MODE,
     )
 
     if pickup_due_time:
         return pickup_due_time, pickup_is_hospital
 
+    # Preserve the existing fallback behaviour.
     try:
-        base = pd.to_datetime(passengers[0]["formatted_time"])
+        base_time = pd.to_datetime(
+            passengers[0]["formatted_time"]
+        )
     except Exception:
-        base = datetime.now()
+        base_time = datetime.now()
 
     if TEST_MODE:
-        base = shift_datetime_one_year(base)
+        base_time = shift_datetime_one_year(base_time)
 
-    return base.isoformat(), pickup_is_hospital
+    return base_time.isoformat(), pickup_is_hospital
 
 
 def build_booking_payload(routing, passengers):
@@ -668,23 +697,36 @@ def build_booking_payload(routing, passengers):
         name,
         primary_phone,
         job_note,
-        ref,
+        reference,
         extra_phones,
     ) = build_metadata(passengers)
 
-    pickup_due_time, pickup_is_hospital = get_pickup_due_time(passengers, routing)
+    # Calculate mobility once for this final booking group.
+    has_w1 = has_w1_mobility(passengers)
+
+    pickup_due_time, pickup_is_hospital = get_pickup_due_time(
+        passengers,
+        routing,
+        has_w1=has_w1,
+    )
+
     destination_text = routing["destination"]["address"]["text"]
     destination_is_hospital = is_hospital(destination_text)
+
     capabilities = get_capabilities(
-        passengers,
-        pickup_is_hospital,
-        destination_is_hospital,
+        pickup_is_hospital=pickup_is_hospital,
+        destination_is_hospital=destination_is_hospital,
+        has_w1=has_w1,
     )
-    appt_time = pd.to_datetime(passengers[0]["formatted_time"]).strftime("%H:%M")
+
+    appointment_time = pd.to_datetime(
+        passengers[0]["formatted_time"]
+    ).strftime("%H:%M")
+
     office_note = build_office_note(
         passengers=passengers,
         extra_phones=extra_phones,
-        appt_time=appt_time,
+        appt_time=appointment_time,
         pickup_is_hospital=pickup_is_hospital,
     )
 
@@ -703,7 +745,9 @@ def build_booking_payload(routing, passengers):
         "name": name,
         "telephoneNumber": primary_phone,
         "pickupDueTime": pickup_due_time,
-        "yourReferences": {"yourReference1": ref},
+        "yourReferences": {
+            "yourReference1": reference,
+        },
         "officeNote": office_note,
         "hold": False,
         "driverConstraints": {
@@ -718,7 +762,7 @@ def build_booking_payload(routing, passengers):
 
 
 def book_run(payload, db_name):
-    booking_response = make_booking(payload)
+    booking_response = make_booking(payload, replacement=(db_name == REBOOKS))
     status = booking_response.get("status")
     jrny_ids = booking_response.get("jrny_ids", [])
 
@@ -741,6 +785,10 @@ def generate_json_from_df(df, db_name):
         runs_to_process = build_runs_to_process(unique_run, run_df)
 
         for run_name, rdf in runs_to_process:
+            if has_missing_coordinates(rdf):
+                hold_group(rdf, db_name, "an address has no coordinates")
+                results[run_name] = {"error": "missing_coordinates"}
+                continue
             try:
                 routing = enrich_routing_points(
                     rdf,
@@ -752,15 +800,13 @@ def generate_json_from_df(df, db_name):
                 try:
                     book_run(results[run_name], db_name)
                 except Exception as e:
-                    print(f"[ERROR] Booking failed for run {run_name}: {e}")
-                    results[run_name]["booking_error"] = str(e)
-                    results[run_name]["booking_trace"] = traceback.format_exc()
+                    # Type only: exception text can carry URLs (with the HERE key) or addresses.
+                    print(f"[ERROR] Booking failed for run {run_name}: {type(e).__name__}")
+                    results[run_name]["booking_error"] = type(e).__name__
 
             except Exception as e:
-                results[run_name] = {
-                    "error": str(e),
-                    "traceback": traceback.format_exc(),
-                }
+                print(f"[ERROR] Run {run_name} failed: {type(e).__name__}")
+                results[run_name] = {"error": type(e).__name__}
 
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2)
+
+    return results
